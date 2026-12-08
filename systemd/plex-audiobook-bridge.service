@@ -1,0 +1,16 @@
+[Unit]
+Description=Plex Audiobook Bridge (Flarum Usenet Unlock -> SABnzbd -> Plex Audiobooks)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/plex-audiobook-bridge
+ExecStart=/usr/bin/python3 %h/plex-audiobook-bridge/plex_audiobook_bridge.py
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

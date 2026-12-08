@@ -1,0 +1,2404 @@
+#!/usr/bin/env python3
+"""
+Plex Audiobook Bridge (GPL-3.0-or-later)
+========================================
+Self-hosted web UI and automation daemon bridging Flarum audiobook communities,
+Usenet NZB resolution, SABnzbd, and Plex Media Server audiobook libraries.
+
+Pipeline:
+  1. Invite-Only Plex OAuth 2.0 PIN gate verified against the local Plex Media Server
+     owner & invited shared users (`plex.tv` v2 pins + server membership check).
+  2. Authenticated `Flarum forum` Flarum session manager (auto-refreshes CSRF & cookies
+     and re-authenticates via `/login` if session expires).
+  3. Discovery & Search across 112k+ `Flarum forum` releases with live cross-checking
+     against `PLEX_AUDIOBOOKS_DIR` to highlight titles already in Plex.
+  4. Automated Unlock & NZB Engine:
+     - Unlocks `Flarum forum` post #1 Thanks gate (`PATCH /api/posts/<id>` `isLiked: true`)
+     - Parses hidden Usenet `Search:` string and optional archive `Password:`
+     - 3-tier NZB resolution:
+         Tier 1: NZBIndex JSON API (`/api/search` -> `/download/<id>.nzb`)
+         Tier 2: Binsearch (`/search` -> `/nzb`)
+         Tier 3: Direct parallel SSL NNTP Date-Binary-Search `XOVER` NZB 1.1 synthesizer
+                 across `alt.binaries.mp3.abooks` & sibling audiobook groups
+  5. Submits NZB + embedded `<meta type="password">` to SABnzbd (`cat=audio`), tracks
+     live download/unpack progress, fallback-extracts nested RAR/7z archives if needed,
+     organizes audio tracks + `cover.jpg` into `PLEX_AUDIOBOOKS_DIR/<Author>/<Book>/`,
+     and triggers an immediate Plex Audiobook library scan.
+"""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import datetime as dt
+import email.utils
+import hashlib
+import hmac
+import html as html_mod
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+
+
+def load_dotenv_file(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+    except Exception as exc:
+        print(f"[ENV WARN] Failed loading {path}: {exc}", file=sys.stderr)
+
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv_file(BASE_DIR / ".env")
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+JOBS_FILE = DATA_DIR / "jobs.json"
+ABOOK_COOKIE_FILE = DATA_DIR / "forum_cookies.json"
+SECRET_FILE = DATA_DIR / "session_secret"
+CLIENT_ID_FILE = DATA_DIR / "plex_client_id"
+
+PORT = int(os.environ.get("PORT", "8903"))
+BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
+
+ABOOK_BASE_URL = (os.environ.get("FORUM_BASE_URL") or os.environ.get("ABOOK_BASE_URL") or "").rstrip("/")
+ABOOK_USERNAME = (os.environ.get("FORUM_USERNAME") or os.environ.get("ABOOK_USERNAME") or "").strip()
+ABOOK_PASSWORD = (os.environ.get("FORUM_PASSWORD") or os.environ.get("ABOOK_PASSWORD") or "").strip()
+ABOOK_INITIAL_REMEMBER = (os.environ.get("FORUM_REMEMBER_COOKIE") or os.environ.get("ABOOK_REMEMBER_COOKIE") or "").strip()
+ABOOK_INITIAL_SESSION = (os.environ.get("FORUM_SESSION_COOKIE") or os.environ.get("ABOOK_SESSION_COOKIE") or "").strip()
+
+SABNZBD_URL = os.environ.get("SABNZBD_URL", "http://127.0.0.1:8080").rstrip("/")
+SABNZBD_INI_PATH = Path(os.environ.get("SABNZBD_INI_PATH", "/config/sabnzbd.ini"))
+SABNZBD_CATEGORY = os.environ.get("SABNZBD_CATEGORY", "audio").strip() or "audio"
+
+PLEX_URL = os.environ.get("PLEX_URL", "http://127.0.0.1:32400").rstrip("/")
+PLEX_PREFS_PATH = Path(
+    os.environ.get(
+        "PLEX_PREFS_PATH",
+        "/config/Plex/Library/Application Support/Plex Media Server/Preferences.xml",
+    )
+)
+PLEX_AUDIOBOOK_SECTION_ID = os.environ.get("PLEX_AUDIOBOOK_SECTION_ID", "7").strip() or "7"
+PLEX_AUDIOBOOKS_DIR = Path(os.environ.get("PLEX_AUDIOBOOKS_DIR", "/media/plex/audiobooks"))
+PLEX_CONTAINER_AUDIOBOOKS_PREFIX = os.environ.get(
+    "PLEX_CONTAINER_AUDIOBOOKS_PREFIX", "/Media/audiobooks"
+).rstrip("/")
+
+SAB_PATH_MAPPINGS = [
+    (os.environ.get("SAB_CONTAINER_MEDIA_PREFIX", "/Media/"), os.environ.get("SAB_HOST_MEDIA_DIR", "/media/plex").rstrip("/") + "/"),
+    (os.environ.get("SAB_CONTAINER_DOWNLOADS_PREFIX", "/Downloads/"), os.environ.get("SAB_HOST_DOWNLOADS_DIR", "/downloads").rstrip("/") + "/"),
+]
+
+NNTP_GROUPS = [
+    "alt.binaries.mp3.abooks",
+    "alt.binaries.mp3.audiobooks",
+    "alt.binaries.audiobooks",
+    "alt.binaries.sounds.mp3.audiobooks",
+]
+
+AUDIO_EXTS = {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+META_EXTS = {".cue", ".nfo", ".opf", ".txt"}
+ARCHIVE_EXTS = {".rar", ".7z", ".zip"}
+
+SESSION_COOKIE_NAME = "plex_abooks_sess"
+SESSION_TTL_SECONDS = 30 * 86400
+PLEX_PRODUCT_NAME = os.environ.get("APP_TITLE", "Plex Audiobook Bridge")
+
+BOOK_POSTS_SLUGS = {
+    "action-adventure-43",
+    "drama-44",
+    "fantasy-paranormal-urban-fantasy-4",
+    "crime-mystery-thriller-9",
+    "horror-8",
+    "science-fiction-7",
+    "steampunk-dystopian-post-apocalyptic-42",
+    "general-fiction-13",
+    "historical-fiction-11",
+    "kids-children-12",
+    "humor-comedy-19",
+    "pseudosciencemetaphysicalconspiracyunexplained-64",
+    "non-fiction-14",
+    "classics-10",
+    "romance-20",
+    "chick-lit-49",
+    "erotic-15",
+    "foreign-22",
+    "westerns-23",
+    "other-stuff-47",
+    "seriescollections-50",
+    "hidden-graveyard-51",
+}
+
+EXCLUDED_TAG_SLUGS = {
+    "requests-21",
+    "filled-requests-39",
+    "expired-requests",
+    "technical-help",
+    "announcements",
+    "introductions",
+    "chit-chat",
+}
+
+LEAD_TAGS_RE = re.compile(r"^(?:\s*[✓✔])?(?:\s*\[[^\]]{1,24}\])+\s*")
+TRAILING_BRACE_RE = re.compile(r"\s*\{([^{}]{2,60})\}\s*$")
+SUBJECT_RE = re.compile(
+    r"^([^\[\]]+?)\s+-\s+"
+    r"(?:\[?([^\[\]]+?)[ ,#]*(?:Book\s+|Vol\.?\s*)?(\d+(?:[.\-]\d+)?)\]?\s*-\s*)?"
+    r"(.+?)\s*(?:[(\[](\d{4})(?:\/\d{4})?[)\]])?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _load_or_create_secret() -> bytes:
+    env_sec = os.environ.get("SESSION_HMAC_SECRET", "").strip()
+    if env_sec:
+        return env_sec.encode("utf-8")
+    if SECRET_FILE.exists():
+        return SECRET_FILE.read_bytes().strip()
+    raw = secrets.token_hex(32).encode("utf-8")
+    SECRET_FILE.write_bytes(raw)
+    os.chmod(SECRET_FILE, 0o600)
+    return raw
+
+
+def _load_or_create_client_id() -> str:
+    env_cid = os.environ.get("PLEX_CLIENT_ID", "").strip()
+    if env_cid:
+        return env_cid
+    if CLIENT_ID_FILE.exists():
+        return CLIENT_ID_FILE.read_text(encoding="utf-8").strip()
+    cid = f"plex-audiobook-bridge-{uuid.uuid4()}"
+    CLIENT_ID_FILE.write_text(cid, encoding="utf-8")
+    return cid
+
+
+SESSION_SECRET = _load_or_create_secret()
+PLEX_CLIENT_ID = _load_or_create_client_id()
+
+
+# ---------------------------------------------------------------------------
+# Local SABnzbd & Plex Configuration Discovery
+# ---------------------------------------------------------------------------
+
+def get_sab_and_nntp_config() -> dict[str, Any]:
+    api_key = os.environ.get("SABNZBD_API_KEY", "").strip()
+    nntp_host = os.environ.get("NNTP_HOST", "").strip()
+    nntp_port = int(os.environ.get("NNTP_PORT", "563") or "563")
+    nntp_user = os.environ.get("NNTP_USERNAME", "").strip()
+    nntp_pass = os.environ.get("NNTP_PASSWORD", "").strip()
+    nntp_ssl = os.environ.get("NNTP_SSL", "1").strip() not in ("0", "false", "False")
+
+    if SABNZBD_INI_PATH.exists():
+        try:
+            text = SABNZBD_INI_PATH.read_text(encoding="utf-8", errors="ignore")
+            current_server = ""
+            servers: list[dict[str, str]] = []
+            cur_srv: dict[str, str] = {}
+            in_servers = False
+            for raw in text.splitlines():
+                s = raw.strip()
+                if s.startswith("[") and not s.startswith("[[") and s.endswith("]"):
+                    if cur_srv and cur_srv.get("host"):
+                        servers.append(cur_srv)
+                        cur_srv = {}
+                    in_servers = s.lower() == "[servers]"
+                    continue
+                if s.startswith("[[") and s.endswith("]]"):
+                    if cur_srv and cur_srv.get("host"):
+                        servers.append(cur_srv)
+                    current_server = s[2:-2].strip()
+                    cur_srv = {"_section": current_server} if in_servers else {}
+                    continue
+                if "=" in s:
+                    k, v = [x.strip().strip('"') for x in s.split("=", 1)]
+                    if not api_key and k == "api_key" and not in_servers:
+                        api_key = v
+                    elif in_servers and cur_srv is not None:
+                        cur_srv.setdefault(k, v)
+            if cur_srv and cur_srv.get("host"):
+                servers.append(cur_srv)
+
+            if not nntp_host and servers:
+                # Prefer highest-priority enabled NNTP server
+                enabled = [sv for sv in servers if sv.get("enable", "1") == "1"]
+                chosen = next(
+                    (sv for sv in enabled if sv.get("priority", "0") == "0"),
+                    enabled[0] if enabled else servers[0],
+                )
+                nntp_host = chosen.get("host", "")
+                nntp_port = int(chosen.get("port", "563") or "563")
+                nntp_user = chosen.get("username", "")
+                nntp_pass = chosen.get("password", "")
+                nntp_ssl = chosen.get("ssl", "1") == "1"
+        except Exception as exc:
+            print(f"[CFG WARN] Failed reading sabnzbd.ini: {exc}", file=sys.stderr)
+
+    return {
+        "sab_api_key": api_key,
+        "nntp_host": nntp_host,
+        "nntp_port": nntp_port,
+        "nntp_user": nntp_user,
+        "nntp_pass": nntp_pass,
+        "nntp_ssl": nntp_ssl,
+    }
+
+
+def get_plex_server_config() -> dict[str, str]:
+    token = os.environ.get("PLEX_SERVER_TOKEN", "").strip()
+    machine_id = os.environ.get("PLEX_MACHINE_ID", "").strip()
+    owner_username = os.environ.get("PLEX_OWNER_USERNAME", "").strip()
+
+    if (not token or not machine_id) and PLEX_PREFS_PATH.exists():
+        try:
+            root = ET.fromstring(PLEX_PREFS_PATH.read_text(encoding="utf-8", errors="ignore"))
+            token = token or root.attrib.get("PlexOnlineToken", "").strip()
+            machine_id = machine_id or root.attrib.get("ProcessedMachineIdentifier", "").strip()
+            owner_username = owner_username or root.attrib.get("PlexOnlineUsername", "").strip()
+        except Exception as exc:
+            print(f"[CFG WARN] Failed reading Plex Preferences.xml: {exc}", file=sys.stderr)
+
+    return {
+        "token": token,
+        "machine_id": machine_id,
+        "owner_username": owner_username,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Signed Session Cookie & Invite-Only Plex OAuth Verifier
+# ---------------------------------------------------------------------------
+
+def sign_session(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(SESSION_SECRET, b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def verify_session_token(token: str) -> dict[str, Any] | None:
+    if not token or "." not in token:
+        return None
+    b64, sig = token.rsplit(".", 1)
+    expected = hmac.new(SESSION_SECRET, b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        pad = "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+_PLEX_PINS_LOCK = threading.Lock()
+_PLEX_PINS: dict[str, dict[str, Any]] = {}
+_PLEX_ACL_CACHE: dict[str, Any] = {"ts": 0.0, "owner_id": "", "owner_user": "", "ids": set(), "users": set(), "emails": set()}
+_PLEX_ACL_LOCK = threading.Lock()
+
+
+def _plex_headers(token: str = "") -> dict[str, str]:
+    h = {
+        "Accept": "application/json",
+        "X-Plex-Product": PLEX_PRODUCT_NAME,
+        "X-Plex-Version": "1.0.0",
+        "X-Plex-Client-Identifier": PLEX_CLIENT_ID,
+        "X-Plex-Platform": "Web",
+        "User-Agent": "Plex-Audiobook-Bridge/1.0",
+    }
+    if token:
+        h["X-Plex-Token"] = token
+    return h
+
+
+def create_plex_pin() -> dict[str, Any]:
+    data = urllib.parse.urlencode({"strong": "true"}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://plex.tv/api/v2/pins",
+        data=data,
+        headers=_plex_headers(),
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        pin = json.loads(resp.read().decode("utf-8"))
+    pin_id = str(pin["id"])
+    code = str(pin["code"])
+    with _PLEX_PINS_LOCK:
+        now = time.time()
+        expired = [k for k, v in _PLEX_PINS.items() if now - v["created"] > 900]
+        for k in expired:
+            _PLEX_PINS.pop(k, None)
+        _PLEX_PINS[pin_id] = {"code": code, "created": now}
+
+    qs = urllib.parse.urlencode(
+        {
+            "clientID": PLEX_CLIENT_ID,
+            "code": code,
+            "context[device][product]": PLEX_PRODUCT_NAME,
+        }
+    )
+    return {
+        "pinId": pin_id,
+        "authUrl": f"https://app.plex.tv/auth#?{qs}",
+    }
+
+
+def _refresh_plex_acl(force: bool = False) -> dict[str, Any]:
+    with _PLEX_ACL_LOCK:
+        if not force and time.time() - _PLEX_ACL_CACHE["ts"] < 120 and _PLEX_ACL_CACHE["ts"] > 0:
+            return _PLEX_ACL_CACHE
+
+        cfg = get_plex_server_config()
+        srv_tok = cfg["token"]
+        mid = cfg["machine_id"]
+        owner_user = cfg["owner_username"].lower()
+        owner_id = ""
+        ids: set[str] = set()
+        users: set[str] = set()
+        emails: set[str] = set()
+        if owner_user:
+            users.add(owner_user)
+
+        if srv_tok:
+            try:
+                req = urllib.request.Request("https://plex.tv/api/v2/user", headers=_plex_headers(srv_tok))
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    u = json.loads(resp.read().decode("utf-8"))
+                owner_id = str(u.get("id") or "")
+                if owner_id:
+                    ids.add(owner_id)
+                for key in ("username", "title"):
+                    val = str(u.get(key) or "").strip().lower()
+                    if val:
+                        users.add(val)
+                em = str(u.get("email") or "").strip().lower()
+                if em:
+                    emails.add(em)
+            except Exception as exc:
+                print(f"[PLEX ACL WARN] Owner lookup: {exc}", file=sys.stderr)
+
+        if srv_tok and mid:
+            try:
+                req = urllib.request.Request(
+                    f"https://plex.tv/api/servers/{mid}/shared_servers",
+                    headers={"X-Plex-Token": srv_tok, "User-Agent": "Plex-Audiobook-Bridge/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    sroot = ET.fromstring(resp.read().decode("utf-8", errors="ignore"))
+                for ss in sroot.findall("SharedServer"):
+                    uid = (ss.attrib.get("userID") or "").strip()
+                    uname = (ss.attrib.get("username") or "").strip().lower()
+                    em = (ss.attrib.get("email") or "").strip().lower()
+                    if uid:
+                        ids.add(uid)
+                    if uname:
+                        users.add(uname)
+                    if em:
+                        emails.add(em)
+            except Exception as exc:
+                print(f"[PLEX ACL WARN] shared_servers lookup: {exc}", file=sys.stderr)
+
+        _PLEX_ACL_CACHE.update(
+            {
+                "ts": time.time(),
+                "owner_id": owner_id,
+                "owner_user": owner_user,
+                "ids": ids,
+                "users": users,
+                "emails": emails,
+            }
+        )
+        return _PLEX_ACL_CACHE
+
+
+def verify_plex_pin_and_authorize(pin_id: str) -> dict[str, Any]:
+    with _PLEX_PINS_LOCK:
+        meta = _PLEX_PINS.get(str(pin_id))
+    query = f"?code={urllib.parse.quote(meta['code'])}" if meta else ""
+    req = urllib.request.Request(
+        f"https://plex.tv/api/v2/pins/{urllib.parse.quote(str(pin_id))}{query}",
+        headers=_plex_headers(),
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        pin_data = json.loads(resp.read().decode("utf-8"))
+
+    user_token = (pin_data.get("authToken") or "").strip()
+    if not user_token:
+        return {"authenticated": False, "pending": True}
+
+    # Fetch signed-in user profile
+    ureq = urllib.request.Request("https://plex.tv/api/v2/user", headers=_plex_headers(user_token))
+    with urllib.request.urlopen(ureq, timeout=12) as uresp:
+        uinfo = json.loads(uresp.read().decode("utf-8"))
+
+    uid = str(uinfo.get("id") or "").strip()
+    username = str(uinfo.get("username") or uinfo.get("title") or "").strip()
+    email = str(uinfo.get("email") or "").strip()
+    thumb = str(uinfo.get("thumb") or "").strip()
+
+    cfg = get_plex_server_config()
+    mid = cfg["machine_id"]
+    acl = _refresh_plex_acl(force=False)
+
+    def _in_acl(a: dict[str, Any]) -> bool:
+        return (
+            (bool(uid) and uid in a["ids"])
+            or (bool(username) and username.lower() in a["users"])
+            or (bool(email) and email.lower() in a["emails"])
+        )
+
+    allowed = _in_acl(acl)
+    if not allowed:
+        acl = _refresh_plex_acl(force=True)
+        allowed = _in_acl(acl)
+
+    # Fallback check: verify if user's own Plex resources include this server's machineIdentifier
+    if not allowed and mid:
+        try:
+            rreq = urllib.request.Request(
+                "https://plex.tv/api/v2/resources?includeHttps=1",
+                headers=_plex_headers(user_token),
+            )
+            with urllib.request.urlopen(rreq, timeout=12) as rresp:
+                resources = json.loads(rresp.read().decode("utf-8"))
+            if isinstance(resources, list):
+                allowed = any(str(r.get("clientIdentifier") or "") == mid for r in resources)
+        except Exception:
+            pass
+
+    with _PLEX_PINS_LOCK:
+        _PLEX_PINS.pop(str(pin_id), None)
+
+    if not allowed:
+        return {
+            "authenticated": False,
+            "pending": False,
+            "denied": True,
+            "error": "Access restricted to invited Plex server members.",
+        }
+
+    is_owner = (bool(uid) and uid == acl.get("owner_id")) or (
+        bool(username) and username.lower() == acl.get("owner_user")
+    )
+    sess = {
+        "uid": uid,
+        "username": username or email or "plex-member",
+        "thumb": thumb,
+        "isOwner": bool(is_owner),
+        "exp": int(time.time()) + SESSION_TTL_SECONDS,
+    }
+    return {"authenticated": True, "user": sess, "cookie": sign_session(sess)}
+
+
+# ---------------------------------------------------------------------------
+# Plex Audiobook Library Inventory Cache (PLEX_AUDIOBOOKS_DIR)
+# ---------------------------------------------------------------------------
+
+class LibraryIndex:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._lock = threading.Lock()
+        self._ts = 0.0
+        self._books: list[dict[str, str]] = []
+        self._norm_titles: set[str] = set()
+        self._author_map: dict[str, str] = {}
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        s = re.sub(r"\(\d{4}\)", " ", text.lower())
+        s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+        return s
+
+    def refresh(self, force: bool = False) -> None:
+        with self._lock:
+            if not force and time.time() - self._ts < 45 and self._ts > 0:
+                return
+            books: list[dict[str, str]] = []
+            norm_titles: set[str] = set()
+            author_map: dict[str, str] = {}
+            if self.root.exists():
+                try:
+                    for author_dir in sorted(self.root.iterdir()):
+                        if not author_dir.is_dir() or author_dir.name.startswith("."):
+                            continue
+                        author_name = author_dir.name
+                        author_map[author_name.lower()] = author_name
+                        for book_dir in sorted(author_dir.iterdir()):
+                            if not book_dir.is_dir() or book_dir.name.startswith("."):
+                                continue
+                            bname = book_dir.name
+                            books.append({"author": author_name, "folder": bname})
+                            nt = self._norm(bname)
+                            if nt:
+                                norm_titles.add(nt)
+                                norm_titles.add(f"{self._norm(author_name)}::{nt}")
+                            # Also index stripped series prefix ("Series 01 - Title (2001)" -> "Title")
+                            if " - " in bname:
+                                tail = self._norm(bname.split(" - ", 1)[1])
+                                if tail:
+                                    norm_titles.add(f"{self._norm(author_name)}::{tail}")
+                except Exception as exc:
+                    print(f"[LIB WARN] Scan failed: {exc}", file=sys.stderr)
+            self._books = books
+            self._norm_titles = norm_titles
+            self._author_map = author_map
+            self._ts = time.time()
+
+    def stats(self) -> dict[str, int]:
+        self.refresh(False)
+        return {"authors": len(self._author_map), "books": len(self._books)}
+
+    def list_books(self) -> list[dict[str, str]]:
+        self.refresh(False)
+        return list(self._books)
+
+    def resolve_author_dir_name(self, author: str) -> str:
+        self.refresh(False)
+        cleaned = sanitize_path_component(author or "Unknown Author")
+        return self._author_map.get(cleaned.lower(), cleaned)
+
+    def has_book(self, author: str, title: str) -> bool:
+        if not title:
+            return False
+        self.refresh(False)
+        nt = self._norm(title)
+        if not nt or len(nt) < 3:
+            return False
+        na = self._norm(author) if author else ""
+        if na and f"{na}::{nt}" in self._norm_titles:
+            return True
+        if not na and nt in self._norm_titles:
+            return True
+        return False
+
+
+LIBRARY_INDEX = LibraryIndex(PLEX_AUDIOBOOKS_DIR)
+
+
+# ---------------------------------------------------------------------------
+# Subject & Post HTML Parser (compatible with Flarum forum Flarum 2 format)
+# ---------------------------------------------------------------------------
+
+def sanitize_path_component(raw: str) -> str:
+    s = html_mod.unescape(str(raw or "")).strip()
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return s[:150] or "Untitled"
+
+
+def parse_abook_subject(raw_title: str) -> dict[str, Any]:
+    s = html_mod.unescape(str(raw_title or "")).replace("\ufeff", "").strip()
+    lead: list[str] = []
+    lm = LEAD_TAGS_RE.match(s)
+    if lm:
+        lead = [m.strip() for m in re.findall(r"\[([^\]]+)\]", lm.group(0))]
+        s = s[lm.end():].strip()
+
+    brace_narrator = ""
+    bm = TRAILING_BRACE_RE.search(s)
+    if bm:
+        brace_narrator = bm.group(1).strip()
+        s = s[:bm.start()].strip()
+
+    m = SUBJECT_RE.match(s)
+    if not m:
+        year_m = re.search(r"[(\[](\d{4})[)\]]\s*$", s)
+        yr = year_m.group(1) if year_m else ""
+        clean_t = s[:year_m.start()].strip() if year_m else s
+        if " - " in clean_t:
+            a_part, t_part = clean_t.split(" - ", 1)
+            return {
+                "lead": lead,
+                "author": a_part.strip(),
+                "series": "",
+                "seriesNum": "",
+                "title": t_part.strip(),
+                "year": yr,
+                "narrator": brace_narrator,
+            }
+        return {
+            "lead": lead,
+            "author": "",
+            "series": "",
+            "seriesNum": "",
+            "title": clean_t,
+            "year": yr,
+            "narrator": brace_narrator,
+        }
+
+    num_raw = (m.group(3) or "").strip()
+    if num_raw.isdigit():
+        num_norm = str(int(num_raw))
+    else:
+        num_norm = num_raw
+
+    return {
+        "lead": lead,
+        "author": (m.group(1) or "").strip(),
+        "series": (m.group(2) or "").strip(),
+        "seriesNum": num_norm,
+        "title": (m.group(4) or "").strip(),
+        "year": (m.group(5) or "").strip(),
+        "narrator": brace_narrator,
+    }
+
+
+def strip_tags_to_lines(fragment: str) -> str:
+    txt = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
+    txt = re.sub(r"</(?:p|div|tr|li|pre|h\d)>", "\n", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    txt = html_mod.unescape(txt).replace("\u200b", "")
+    return txt
+
+
+def parse_post_metadata(title: str, content_html: str) -> dict[str, Any]:
+    parsed = parse_abook_subject(title)
+    cover_url = ""
+    has_locked_gate = "abook-gate-locked" in (content_html or "")
+    has_open_gate = "abook-gate-open" in (content_html or "")
+
+    for m in re.finditer(r'<img[^>]+src=["\']([^"\']+)["\']', content_html or "", flags=re.I):
+        src = html_mod.unescape(m.group(1).strip())
+        if not src.startswith(("http://", "https://")):
+            continue
+        if re.search(r"smileys?|emoji|gravatar|avatar", src, re.I):
+            continue
+        cover_url = src
+        break
+
+    # Remove hidden/open gate box before extracting public description/specs
+    clean_html = re.sub(
+        r'<div[^>]+class="[^"]*bbcode-hide-content[^"]*"[^>]*>.*$',
+        "",
+        content_html or "",
+        flags=re.I | re.S,
+    )
+    plain = strip_tags_to_lines(clean_html)
+    fields: dict[str, str] = {}
+    field_patterns = [
+        (re.compile(r"^(?:Title)\s*:\s*(.+)$", re.I), "Title"),
+        (re.compile(r"^(?:Author|Written\s*By)\s*:\s*(.+)$", re.I), "Author"),
+        (re.compile(r"^(?:Read\s*By|Narrator|Narrated\s*By)\s*:\s*(.+)$", re.I), "Narrator"),
+        (re.compile(r"^(?:Series)\s*:\s*(.+)$", re.I), "Series"),
+        (re.compile(r"^(?:Copyright(?:\s*Year)?|Year|Date|Release\s*Date)\s*:\s*(.+)$", re.I), "Year"),
+        (re.compile(r"^(?:Audiobook\s*Publisher|Publisher)\s*:\s*(.+)$", re.I), "Publisher"),
+        (re.compile(r"^(?:Total\s*Duration|Duration|Length|Playing\s*Time|Runtime)\s*:\s*(.+)$", re.I), "Duration"),
+        (re.compile(r"^(?:File\s*Type|Format|Media\s*Format|Encoding|Encoded\s*At|Bitrate)\s*:\s*(.+)$", re.I), "Format"),
+        (re.compile(r"^(?:Total\s*Size|File\s*Size|Size)\s*:\s*(.+)$", re.I), "Size"),
+        (re.compile(r"^(?:Number\s*of\s*Chapters|Chapters)\s*:\s*(.+)$", re.I), "Chapters"),
+    ]
+
+    desc_lines: list[str] = []
+    in_desc = False
+    for raw_line in plain.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if in_desc and desc_lines and desc_lines[-1] != "":
+                desc_lines.append("")
+            continue
+        if re.match(r"^=+$", line):
+            continue
+        if re.match(r"^(?:Book\s*Description|Description|Synopsis|Summary)\b", line, re.I):
+            in_desc = True
+            continue
+        if re.match(r"^(?:General\s*Information|File\s*Information)\b", line, re.I):
+            in_desc = False
+            continue
+
+        matched_kv = False
+        if len(line) <= 150:
+            for pat, label in field_patterns:
+                mm = pat.match(line)
+                if mm:
+                    val = mm.group(1).strip()
+                    if val and val.lower() not in ("n/a", "none", "-") and not val.startswith("http"):
+                        fields.setdefault(label, val)
+                    matched_kv = True
+                    break
+        if not matched_kv and in_desc:
+            if not re.search(r"No errors on upload|show up on indexers|PM me directly", line, re.I):
+                desc_lines.append(line)
+
+    author = parsed["author"] or fields.get("Author", "")
+    book_title = parsed["title"] or fields.get("Title", "") or title
+    year = parsed["year"]
+    if not year and fields.get("Year"):
+        ym = re.search(r"\b(19\d{2}|20\d{2})\b", fields["Year"])
+        if ym:
+            year = ym.group(1)
+        elif re.match(r"^\d{2}-\d{2}-(\d{2})$", fields["Year"]):
+            yy = int(fields["Year"].split("-")[-1])
+            year = f"20{yy:02d}" if yy <= 40 else f"19{yy:02d}"
+
+    narrator = fields.get("Narrator") or parsed.get("narrator", "")
+    series = parsed["series"]
+    if not series and fields.get("Series") and fields["Series"].lower() not in ("n/a", "none"):
+        series = fields["Series"]
+
+    description = "\n".join(desc_lines).strip()
+    if not description:
+        # Fallback: paragraphs longer than 80 chars that aren't key-value lines
+        paras = [
+            ln.strip()
+            for ln in plain.splitlines()
+            if len(ln.strip()) > 85 and ":" not in ln.strip()[:22]
+        ]
+        description = "\n\n".join(paras[:4])
+
+    return {
+        "author": author,
+        "title": book_title,
+        "series": series,
+        "seriesNum": parsed["seriesNum"],
+        "year": year,
+        "narrator": narrator,
+        "publisher": fields.get("Publisher", ""),
+        "duration": fields.get("Duration", ""),
+        "format": fields.get("Format", ""),
+        "size": fields.get("Size", ""),
+        "chapters": fields.get("Chapters", ""),
+        "leadTags": parsed["lead"],
+        "cover": cover_url,
+        "description": description[:1600],
+        "hasLockedGate": has_locked_gate,
+        "hasOpenGate": has_open_gate,
+        "inPlex": LIBRARY_INDEX.has_book(author, book_title),
+    }
+
+
+def extract_unlocked_credentials(content_html: str) -> dict[str, str]:
+    """Extract Usenet search string and optional archive password from unlocked gate HTML."""
+    if not content_html:
+        return {"search_string": "", "password": ""}
+
+    # Focus on .abook-gate-body if present
+    m_gate = re.search(
+        r'<div[^>]+class="[^"]*abook-gate-body[^"]*"[^>]*>(.*?)</div>\s*</div>',
+        content_html,
+        flags=re.I | re.S,
+    )
+    scope = m_gate.group(1) if m_gate else content_html
+
+    # Tokenize into sequentially ordered blocks (<p> labels and <pre><code> values)
+    tokens: list[tuple[str, str]] = []
+    for m in re.finditer(r"<(pre|p|div)[^>]*>(.*?)</\1>", scope, flags=re.I | re.S):
+        tag = m.group(1).lower()
+        val = html_mod.unescape(re.sub(r"<[^>]+>", "", m.group(2))).replace("\u200b", "").strip()
+        if val:
+            tokens.append((tag, val))
+
+    search_str = ""
+    password = ""
+    pending_kind = ""
+
+    for tag, val in tokens:
+        low = val.lower().rstrip(":").strip()
+        if tag != "pre" and low in ("search", "search string", "usenet search", "code", "nzb", "header"):
+            pending_kind = "search"
+            continue
+        if tag != "pre" and low in ("password", "pass", "pw", "archive password", "rar password"):
+            pending_kind = "password"
+            continue
+
+        # Inline "Search: xxx" or "Password: yyy"
+        for line in val.splitlines():
+            ln = line.strip()
+            ms = re.match(r"^(?:Search(?:\s*string)?|Code)\s*:\s*(.+)$", ln, re.I)
+            if ms and not search_str:
+                search_str = ms.group(1).strip()
+                continue
+            mp = re.match(r"^(?:Password|Pass|PW)\s*:\s*(.+)$", ln, re.I)
+            if mp and not password:
+                password = mp.group(1).strip()
+                continue
+
+        if tag == "pre":
+            if pending_kind == "search" and not search_str:
+                search_str = val.splitlines()[0].strip()
+                pending_kind = ""
+            elif pending_kind == "password" and not password:
+                password = val.splitlines()[0].strip()
+                pending_kind = ""
+            elif not search_str:
+                search_str = val.splitlines()[0].strip()
+
+    # Fallback: raw <pre><code> extraction
+    if not search_str:
+        pres = [
+            html_mod.unescape(re.sub(r"<[^>]+>", "", pm.group(1))).strip()
+            for pm in re.finditer(r"<pre[^>]*>(.*?)</pre>", scope, flags=re.I | re.S)
+        ]
+        pres = [p for p in pres if p]
+        if pres:
+            search_str = pres[0].splitlines()[0].strip()
+            if len(pres) >= 2 and not password and re.search(r"password|pass\s*:", scope, re.I):
+                password = pres[1].splitlines()[0].strip()
+
+    return {"search_string": search_str, "password": password}
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Flarum forum Flarum Client
+# ---------------------------------------------------------------------------
+
+class AbookClient:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.cookies: dict[str, str] = {}
+        self.csrf_token: str = ""
+        self.user_id: int = 0
+        self._load_cookies()
+
+    def _load_cookies(self) -> None:
+        if ABOOK_COOKIE_FILE.exists():
+            try:
+                data = json.loads(ABOOK_COOKIE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self.cookies.update({k: str(v) for k, v in data.items() if v})
+            except Exception:
+                pass
+        if ABOOK_INITIAL_REMEMBER and not self.cookies.get("flarum_remember"):
+            self.cookies["flarum_remember"] = ABOOK_INITIAL_REMEMBER
+        if ABOOK_INITIAL_SESSION and not self.cookies.get("flarum_session"):
+            self.cookies["flarum_session"] = ABOOK_INITIAL_SESSION
+
+    def _save_cookies(self) -> None:
+        try:
+            ABOOK_COOKIE_FILE.write_text(json.dumps(self.cookies, indent=2), encoding="utf-8")
+            os.chmod(ABOOK_COOKIE_FILE, 0o600)
+        except Exception as exc:
+            print(f"[ABOOK WARN] Saving cookies failed: {exc}", file=sys.stderr)
+
+    def _ingest_response_headers(self, headers: Any) -> None:
+        csrf = headers.get("X-CSRF-Token") or headers.get("x-csrf-token")
+        if csrf:
+            self.csrf_token = csrf.strip()
+        set_cookies = headers.get_all("Set-Cookie") if hasattr(headers, "get_all") else []
+        changed = False
+        for sc in set_cookies or []:
+            c = SimpleCookie()
+            try:
+                c.load(sc)
+                for k, morsel in c.items():
+                    if morsel.value and morsel.value != "deleted":
+                        self.cookies[k] = morsel.value
+                        changed = True
+            except Exception:
+                pass
+        if changed:
+            self._save_cookies()
+
+    def _cookie_header(self) -> str:
+        return "; ".join(f"{k}={v}" for k, v in self.cookies.items() if v)
+
+    def ensure_authenticated(self, force_login: bool = False) -> None:
+        with self._lock:
+            if not force_login and self.user_id > 0 and self.csrf_token:
+                return
+
+            req = urllib.request.Request(
+                f"{ABOOK_BASE_URL}/",
+                headers={
+                    "Cookie": self._cookie_header(),
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                self._ingest_response_headers(resp.headers)
+                html = resp.read().decode("utf-8", errors="ignore")
+
+            m = re.search(
+                r'<script id="flarum-json-payload" type="application/json">(.*?)</script>',
+                html,
+                re.S,
+            )
+            if m:
+                try:
+                    payload = json.loads(m.group(1))
+                    sess = payload.get("session") or {}
+                    self.user_id = int(sess.get("userId") or 0)
+                    if sess.get("csrfToken"):
+                        self.csrf_token = str(sess["csrfToken"])
+                except Exception:
+                    pass
+
+            if self.user_id > 0 and not force_login:
+                return
+
+            if not ABOOK_USERNAME or not ABOOK_PASSWORD:
+                raise RuntimeError("Flarum forum session expired and ABOOK_USERNAME/ABOOK_PASSWORD not configured.")
+
+            body = json.dumps(
+                {
+                    "identification": ABOOK_USERNAME,
+                    "password": ABOOK_PASSWORD,
+                    "remember": True,
+                }
+            ).encode("utf-8")
+            lreq = urllib.request.Request(
+                f"{ABOOK_BASE_URL}/login",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "Cookie": self._cookie_header(),
+                    "X-CSRF-Token": self.csrf_token,
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(lreq, timeout=15) as lresp:
+                self._ingest_response_headers(lresp.headers)
+                ldata = json.loads(lresp.read().decode("utf-8", errors="ignore") or "{}")
+                self.user_id = int(ldata.get("userId") or self.user_id or 1)
+            self._save_cookies()
+
+    def api_request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        retry_auth: bool = True,
+    ) -> dict[str, Any]:
+        self.ensure_authenticated(force_login=False)
+        url = path if path.startswith("http") else f"{ABOOK_BASE_URL}{path}"
+        data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {
+            "Accept": "application/vnd.api+json, application/json",
+            "Cookie": self._cookie_header(),
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        }
+        if self.csrf_token:
+            headers["X-CSRF-Token"] = self.csrf_token
+        if data_bytes is not None:
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                self._ingest_response_headers(resp.headers)
+                return json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 401, 403) and retry_auth:
+                with self._lock:
+                    self.user_id = 0
+                    self.ensure_authenticated(force_login=(exc.code in (401, 403)))
+                return self.api_request(method, path, payload, retry_auth=False)
+            err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+            raise RuntimeError(f"Flarum forum HTTP {exc.code}: {err_body}") from exc
+
+    def discover(self) -> dict[str, Any]:
+        top_raw = self.api_request("GET", "/api/abook/top-releases?limit=24&period=30d")
+        rec_raw = self.api_request("GET", "/api/abook/recent-releases?limit=24")
+
+        def _fmt_card(item: dict[str, Any]) -> dict[str, Any]:
+            parsed = parse_abook_subject(item.get("title") or "")
+            author = parsed["author"]
+            btitle = parsed["title"] or item.get("title", "")
+            return {
+                "id": str(item.get("id") or ""),
+                "slug": str(item.get("slug") or ""),
+                "rawTitle": str(item.get("title") or ""),
+                "author": author,
+                "title": btitle,
+                "series": parsed["series"],
+                "seriesNum": parsed["seriesNum"],
+                "year": parsed["year"],
+                "narrator": parsed["narrator"],
+                "cover": proxy_cover_url(str(item.get("cover") or "")),
+                "thanks": int(item.get("thanks") or 0),
+                "createdAt": str(item.get("createdAt") or ""),
+                "board": (item.get("board") or {}).get("short") or (item.get("board") or {}).get("name") or "",
+                "inPlex": LIBRARY_INDEX.has_book(author, btitle),
+            }
+
+        return {
+            "top": [_fmt_card(x) for x in (top_raw.get("items") or [])],
+            "recent": [_fmt_card(x) for x in (rec_raw.get("items") or [])],
+            "library": LIBRARY_INDEX.stats(),
+        }
+
+    def search(self, query: str, sort: str = "") -> list[dict[str, Any]]:
+        q = query.strip()
+        if not q:
+            return []
+
+        # Direct Flarum forum URL or discussion ID shortcut
+        m_url = re.search(r"/d/(\d+)", q, re.I)
+        if m_url or q.isdigit():
+            did = m_url.group(1) if m_url else q
+            detail = self.get_discussion_detail(did)
+            return [detail] if detail else []
+
+        params: dict[str, str] = {
+            "filter[q]": q,
+            "include": "firstPost,tags,user",
+            "page[limit]": "28",
+        }
+        if sort in ("-createdAt", "-commentCount", "createdAt"):
+            params["sort"] = sort
+
+        doc = self.api_request("GET", "/api/discussions?" + urllib.parse.urlencode(params))
+        posts_by_id: dict[str, dict[str, Any]] = {}
+        tags_by_id: dict[str, dict[str, Any]] = {}
+        for inc in doc.get("included") or []:
+            itype = inc.get("type")
+            iid = str(inc.get("id") or "")
+            if itype == "posts":
+                posts_by_id[iid] = inc
+            elif itype == "tags":
+                tags_by_id[iid] = inc
+
+        results: list[dict[str, Any]] = []
+        for d in doc.get("data") or []:
+            did = str(d.get("id") or "")
+            attrs = d.get("attributes") or {}
+            raw_title = str(attrs.get("title") or "")
+            rels = d.get("relationships") or {}
+
+            tag_ids = [str(t.get("id")) for t in ((rels.get("tags") or {}).get("data") or [])]
+            tag_objs = [tags_by_id[tid] for tid in tag_ids if tid in tags_by_id]
+            tag_slugs = {str((t.get("attributes") or {}).get("slug") or "") for t in tag_objs}
+
+            if tag_slugs & EXCLUDED_TAG_SLUGS:
+                continue
+            if attrs.get("abookRequestStatus"):
+                continue
+
+            fp_id = str(((rels.get("firstPost") or {}).get("data") or {}).get("id") or "")
+            fp = posts_by_id.get(fp_id) or {}
+            fp_attrs = fp.get("attributes") or {}
+            content_html = str(fp_attrs.get("contentHtml") or "")
+
+            in_book_board = bool(tag_slugs & BOOK_POSTS_SLUGS)
+            meta = parse_post_metadata(raw_title, content_html)
+            is_release = (
+                in_book_board
+                or meta["hasLockedGate"]
+                or meta["hasOpenGate"]
+                or bool(meta["format"] or meta["duration"] or meta["narrator"])
+            )
+            if not is_release:
+                continue
+
+            primary_board = ""
+            for t in tag_objs:
+                tname = str((t.get("attributes") or {}).get("name") or "")
+                if tname:
+                    primary_board = tname
+                    break
+
+            results.append(
+                {
+                    "id": did,
+                    "slug": str(attrs.get("slug") or did),
+                    "rawTitle": raw_title,
+                    "createdAt": str(
+                        attrs.get("createdAt")
+                        or attrs.get("startTime")
+                        or fp_attrs.get("createdAt")
+                        or ""
+                    ),
+                    "board": primary_board,
+                    "thanks": int(fp_attrs.get("likesCount") or 0),
+                    "author": meta["author"],
+                    "title": meta["title"],
+                    "series": meta["series"],
+                    "seriesNum": meta["seriesNum"],
+                    "year": meta["year"],
+                    "narrator": meta["narrator"],
+                    "publisher": meta["publisher"],
+                    "duration": meta["duration"],
+                    "format": meta["format"],
+                    "size": meta["size"],
+                    "leadTags": meta["leadTags"],
+                    "cover": proxy_cover_url(meta["cover"]),
+                    "rawCover": meta["cover"],
+                    "description": meta["description"],
+                    "unlocked": meta["hasOpenGate"],
+                    "inPlex": meta["inPlex"],
+                }
+            )
+        return results
+
+    def get_discussion_detail(self, discussion_id: str) -> dict[str, Any]:
+        doc = self.api_request("GET", f"/api/discussions/{urllib.parse.quote(str(discussion_id))}")
+        d = doc.get("data") or {}
+        attrs = d.get("attributes") or {}
+        raw_title = str(attrs.get("title") or "")
+        first_post: dict[str, Any] = {}
+        tags: list[str] = []
+        for inc in doc.get("included") or []:
+            if inc.get("type") == "posts" and (inc.get("attributes") or {}).get("number") == 1:
+                first_post = inc
+            elif inc.get("type") == "tags":
+                tname = str((inc.get("attributes") or {}).get("name") or "")
+                if tname:
+                    tags.append(tname)
+
+        fp_attrs = first_post.get("attributes") or {}
+        content_html = str(fp_attrs.get("contentHtml") or "")
+        meta = parse_post_metadata(raw_title, content_html)
+        return {
+            "id": str(d.get("id") or discussion_id),
+            "slug": str(attrs.get("slug") or discussion_id),
+            "rawTitle": raw_title,
+            "createdAt": str(
+                attrs.get("createdAt")
+                or attrs.get("startTime")
+                or fp_attrs.get("createdAt")
+                or ""
+            ),
+            "board": tags[0] if tags else "",
+            "firstPostId": str(first_post.get("id") or ""),
+            "thanks": int(fp_attrs.get("likesCount") or 0),
+            "contentHtml": content_html,
+            "rawCover": meta["cover"],
+            "cover": proxy_cover_url(meta["cover"]),
+            **{k: v for k, v in meta.items() if k != "cover"},
+        }
+
+    def unlock_discussion(self, discussion_id: str) -> dict[str, Any]:
+        detail = self.get_discussion_detail(discussion_id)
+        fp_id = detail.get("firstPostId") or ""
+        if not fp_id:
+            raise RuntimeError(f"Discussion {discussion_id} has no first post.")
+
+        creds = extract_unlocked_credentials(detail["contentHtml"])
+        if not detail.get("hasOpenGate") or not creds["search_string"]:
+            # Execute the "Say thanks" unlock action on Post #1
+            self.api_request(
+                "PATCH",
+                f"/api/posts/{urllib.parse.quote(fp_id)}",
+                payload={
+                    "data": {
+                        "type": "posts",
+                        "id": str(fp_id),
+                        "attributes": {"isLiked": True},
+                    }
+                },
+            )
+            detail = self.get_discussion_detail(discussion_id)
+            creds = extract_unlocked_credentials(detail["contentHtml"])
+
+        if not creds["search_string"]:
+            raise RuntimeError(
+                "Post unlocked on Flarum forum, but no Usenet search string was found in the release post."
+            )
+
+        detail["search_string"] = creds["search_string"]
+        detail["archive_password"] = creds["password"]
+        return detail
+
+
+ABOOK = AbookClient()
+
+
+def proxy_cover_url(raw_url: str) -> str:
+    if not raw_url:
+        return ""
+    if raw_url.startswith("http://"):
+        return f"/api/cover?u={urllib.parse.quote(raw_url, safe='')}"
+    return raw_url
+
+
+# ---------------------------------------------------------------------------
+# 3-Tier Usenet Search String -> NZB Resolver
+# ---------------------------------------------------------------------------
+
+def _is_valid_nzb_bytes(data: bytes) -> bool:
+    if not data or len(data) < 120:
+        return False
+    try:
+        root = ET.fromstring(data)
+        return root.tag.lower().endswith("nzb") and any(
+            el.tag.lower().endswith("file") for el in root.iter()
+        )
+    except Exception:
+        return False
+
+
+def inject_nzb_password(nzb_bytes: bytes, password: str) -> bytes:
+    if not password:
+        return nzb_bytes
+    try:
+        ET.register_namespace("", "http://www.newzbin.com/DTD/2003/nzb")
+        root = ET.fromstring(nzb_bytes)
+        ns_match = re.match(r"^\{([^}]+)\}", root.tag)
+        ns = f"{{{ns_match.group(1)}}}" if ns_match else ""
+        head = root.find(f"{ns}head")
+        if head is None:
+            head = ET.Element(f"{ns}head")
+            root.insert(0, head)
+        for existing in list(head.findall(f"{ns}meta")):
+            if existing.attrib.get("type", "").lower() == "password":
+                head.remove(existing)
+        meta = ET.SubElement(head, f"{ns}meta", {"type": "password"})
+        meta.text = password
+        out = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        return out
+    except Exception:
+        return nzb_bytes
+
+
+def _candidate_queries(raw_search: str) -> list[str]:
+    queries = [raw_search.strip()]
+    # Legacy SPOT posts sometimes wrap the search phrase in quotes or prefix `(NMR 64 kbps)`
+    cleaned = re.sub(r"^\([^)]+\)\s*", "", raw_search.strip()).strip(" ,\"'")
+    if cleaned and cleaned not in queries:
+        queries.append(cleaned)
+    quoted = re.findall(r'"([^"]{6,})"', raw_search)
+    for q in quoted:
+        qs = q.strip(" ,")
+        if qs and qs not in queries:
+            queries.append(qs)
+    return [q for q in queries if q]
+
+
+def _resolve_via_nzbindex(search_string: str) -> tuple[bytes | None, str]:
+    for q in _candidate_queries(search_string):
+        url = "https://nzbindex.com/api/search?" + urllib.parse.urlencode(
+            {"q": q, "sort": "sizedesc", "max": "25"}
+        )
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        items = ((payload.get("data") or {}).get("content")) or []
+        valid = [it for it in items if it.get("id") and int(it.get("size") or 0) > 32768]
+        if not valid:
+            continue
+        # If multiple collections share the exact search token, include up to 10 matching IDs
+        q_low = q.lower()
+        matching_ids = [
+            str(it["id"])
+            for it in valid
+            if q_low in str(it.get("name") or "").lower()
+        ] or [str(valid[0]["id"])]
+        matching_ids = matching_ids[:10]
+
+        if len(matching_ids) == 1:
+            dl_url = f"https://nzbindex.com/download/{urllib.parse.quote(matching_ids[0])}.nzb"
+        else:
+            dl_url = f"https://nzbindex.com/download?ids={urllib.parse.quote(','.join(matching_ids))}"
+
+        dreq = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(dreq, timeout=20) as dresp:
+            nzb_bytes = dresp.read()
+        if _is_valid_nzb_bytes(nzb_bytes):
+            return nzb_bytes, "NZBIndex"
+    return None, ""
+
+
+def _resolve_via_binsearch(search_string: str) -> tuple[bytes | None, str]:
+    for q in _candidate_queries(search_string):
+        url = "https://binsearch.info/search?" + urllib.parse.urlencode({"q": q})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        ids = re.findall(r'<input[^>]*type="checkbox"[^>]*name="([^"]+)"', html)
+        if not ids:
+            continue
+        params = [(cid, "on") for cid in ids[:10]]
+        dl_url = "https://binsearch.info/nzb?" + urllib.parse.urlencode(params)
+        dreq = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(dreq, timeout=20) as dresp:
+            nzb_bytes = dresp.read()
+        if _is_valid_nzb_bytes(nzb_bytes):
+            return nzb_bytes, "Binsearch"
+    return None, ""
+
+
+class MiniNNTP:
+    """Zero-dependency SSL NNTP client for high-speed date binary search & XOVER scanning."""
+
+    def __init__(self, host: str, port: int, user: str, password: str, use_ssl: bool = True) -> None:
+        raw = socket.create_connection((host, port), timeout=18)
+        if use_ssl:
+            ctx = ssl.create_default_context()
+            self.sock: socket.socket = ctx.wrap_socket(raw, server_hostname=host)
+        else:
+            self.sock = raw
+        self.f = self.sock.makefile("rb")
+        banner = self.readline()
+        if not banner.startswith(("200", "201")):
+            raise RuntimeError(f"NNTP banner error: {banner}")
+        if user:
+            r1 = self.cmd(f"AUTHINFO USER {user}")
+            if r1.startswith("381"):
+                r2 = self.cmd(f"AUTHINFO PASS {password}")
+                if not r2.startswith("281"):
+                    raise RuntimeError("NNTP authentication failed.")
+
+    def readline_raw(self) -> bytes:
+        return self.f.readline()
+
+    def readline(self) -> str:
+        return self.readline_raw().decode("latin1", errors="replace").rstrip("\r\n")
+
+    def cmd(self, line: str) -> str:
+        self.sock.sendall((line + "\r\n").encode("latin1"))
+        return self.readline()
+
+    def group(self, name: str) -> tuple[int, int, int]:
+        r = self.cmd(f"GROUP {name}")
+        if not r.startswith("211"):
+            raise RuntimeError(f"GROUP {name} failed: {r}")
+        parts = r.split()
+        return int(parts[1]), int(parts[2]), int(parts[3])
+
+    def xover(self, lo: int, hi: int) -> list[list[str]]:
+        if hi < lo:
+            return []
+        r = self.cmd(f"XOVER {lo}-{hi}")
+        if not r.startswith("224"):
+            return []
+        rows: list[list[str]] = []
+        while True:
+            raw = self.readline_raw()
+            if not raw:
+                break
+            line = raw.decode("latin1", errors="replace").rstrip("\r\n")
+            if line == ".":
+                break
+            if line.startswith(".."):
+                line = line[1:]
+            cols = line.split("\t")
+            if len(cols) >= 7:
+                rows.append(cols)
+        return rows
+
+    def close(self) -> None:
+        try:
+            self.cmd("QUIT")
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def _parse_nntp_ts(date_hdr: str) -> float | None:
+    if not date_hdr:
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(date_hdr)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except Exception:
+        return None
+
+
+def _bsearch_article_by_ts(client: MiniNNTP, first: int, last: int, target_ts: float) -> int:
+    lo, hi = first, last
+    steps = 0
+    while lo < hi and steps < 32:
+        mid = (lo + hi) // 2
+        steps += 1
+        rows = client.xover(max(first, mid - 20), min(last, mid + 20))
+        ts = None
+        for r in rows:
+            ts = _parse_nntp_ts(r[3])
+            if ts is not None:
+                break
+        if ts is None:
+            lo = min(hi, mid + 25)
+            continue
+        if ts < target_ts:
+            lo = mid + 1
+        else:
+            hi = mid
+    return max(first, min(last, lo))
+
+
+_YENC_SEG_RE = re.compile(r"\((\d{1,5})/(\d{1,5})\)\s*(?:\d+\s*)?$")
+
+
+def _xml_attr(val: str) -> str:
+    return xml_escape(str(val), {'"': "&quot;", "'": "&apos;"})
+
+
+def _synthesize_nzb_from_xover(group: str, hits: list[list[str]], password: str = "") -> bytes:
+    files_map: dict[str, dict[str, Any]] = {}
+    for cols in hits:
+        subj = cols[1].strip()
+        poster = cols[2].strip() or "poster@usenet"
+        ts = int(_parse_nntp_ts(cols[3]) or time.time())
+        msgid = cols[4].strip().lstrip("<").rstrip(">")
+        try:
+            nbytes = int(cols[6].strip() or "0")
+        except ValueError:
+            nbytes = 500000
+        if not msgid:
+            continue
+
+        seg_num = 1
+        file_key = subj
+        m_seg = _YENC_SEG_RE.search(subj)
+        if m_seg:
+            seg_num = max(1, int(m_seg.group(1)))
+            total_segs = m_seg.group(2)
+            file_key = subj[:m_seg.start()].strip() + f" (1/{total_segs})"
+
+        entry = files_map.setdefault(
+            file_key,
+            {"subject": file_key, "poster": poster, "date": ts, "segments": {}},
+        )
+        if ts > entry["date"]:
+            entry["date"] = ts
+        entry["segments"][seg_num] = (nbytes, msgid)
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/2003/nzb/nzb-1.1.dtd">',
+        '<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">',
+        "  <head>",
+    ]
+    if password:
+        lines.append(f'    <meta type="password">{xml_escape(password)}</meta>')
+    lines.append("  </head>")
+
+    for fk in sorted(files_map.keys()):
+        fobj = files_map[fk]
+        if not fobj["segments"]:
+            continue
+        lines.append(
+            f'  <file poster="{_xml_attr(fobj["poster"])}" '
+            f'date="{fobj["date"]}" subject="{_xml_attr(fobj["subject"])}">'
+        )
+        lines.append(f"    <groups><group>{xml_escape(group)}</group></groups>")
+        lines.append("    <segments>")
+        for snum in sorted(fobj["segments"].keys()):
+            nb, mid = fobj["segments"][snum]
+            lines.append(f'      <segment bytes="{nb}" number="{snum}">{xml_escape(mid)}</segment>')
+        lines.append("    </segments>")
+        lines.append("  </file>")
+
+    lines.append("</nzb>")
+    return "\n".join(lines).encode("utf-8")
+
+
+def _resolve_via_direct_nntp(
+    search_string: str,
+    created_at_iso: str,
+    password: str = "",
+) -> tuple[bytes | None, str]:
+    cfg = get_sab_and_nntp_config()
+    host = cfg["nntp_host"]
+    port = cfg["nntp_port"]
+    user = cfg["nntp_user"]
+    pw = cfg["nntp_pass"]
+    use_ssl = cfg["nntp_ssl"]
+    if not host or not user:
+        return None, ""
+
+    try:
+        if created_at_iso:
+            dt_obj = dt.datetime.fromisoformat(created_at_iso.replace("Z", "+00:00"))
+            if dt_obj.tzinfo is None:
+                dt_obj = dt_obj.replace(tzinfo=dt.timezone.utc)
+            base_ts = dt_obj.timestamp()
+        else:
+            base_ts = time.time()
+    except Exception:
+        base_ts = time.time()
+
+    needles = [q.lower() for q in _candidate_queries(search_string)]
+
+    for grp in NNTP_GROUPS:
+        ctrl: MiniNNTP | None = None
+        try:
+            ctrl = MiniNNTP(host, port, user, pw, use_ssl=use_ssl)
+            _, first, last = ctrl.group(grp)
+            center = _bsearch_article_by_ts(ctrl, first, last, base_ts)
+            ctrl.close()
+            ctrl = None
+
+            # Pass 1: tight +/- 30,000 article window around post timestamp (6 parallel sockets, ~3.5s)
+            # Pass 2 (primary group only): wider outer wings up to +/- 120,000 articles
+            windows: list[list[tuple[int, int]]] = [
+                [(max(first, center - 30000), min(last, center + 30000))]
+            ]
+            if grp == "alt.binaries.mp3.abooks":
+                wings: list[tuple[int, int]] = []
+                if center - 30001 >= first:
+                    wings.append((max(first, center - 120000), center - 30001))
+                if center + 30001 <= last:
+                    wings.append((center + 30001, min(last, center + 120000)))
+                if wings:
+                    windows.append(wings)
+
+            for span_list in windows:
+                worker_slices: list[tuple[int, int]] = []
+                for s_lo, s_hi in span_list:
+                    if s_hi < s_lo:
+                        continue
+                    total = s_hi - s_lo + 1
+                    n_workers = min(6, max(1, (total + 7999) // 8000))
+                    step = (total + n_workers - 1) // n_workers
+                    for pos in range(s_lo, s_hi + 1, step):
+                        worker_slices.append((pos, min(s_hi, pos + step - 1)))
+
+                if not worker_slices:
+                    continue
+
+                def _scan_slice(rng: tuple[int, int]) -> list[list[str]]:
+                    w = MiniNNTP(host, port, user, pw, use_ssl=use_ssl)
+                    try:
+                        w.group(grp)
+                        out: list[list[str]] = []
+                        # Stream in 10k XOVER sub-batches on the same persistent SSL socket
+                        for sub_lo in range(rng[0], rng[1] + 1, 10000):
+                            sub_hi = min(rng[1], sub_lo + 9999)
+                            for r in w.xover(sub_lo, sub_hi):
+                                if any(nd in r[1].lower() for nd in needles):
+                                    out.append(r)
+                        return out
+                    finally:
+                        w.close()
+
+                hits: list[list[str]] = []
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(worker_slices))) as pool:
+                    for part_hits in pool.map(_scan_slice, worker_slices):
+                        hits.extend(part_hits)
+
+                if hits:
+                    nzb_bytes = _synthesize_nzb_from_xover(grp, hits, password=password)
+                    if _is_valid_nzb_bytes(nzb_bytes):
+                        return nzb_bytes, f"Direct NNTP ({grp})"
+        except Exception as exc:
+            print(f"[NNTP WARN] {grp}: {exc}", file=sys.stderr)
+        finally:
+            if ctrl:
+                ctrl.close()
+
+    return None, ""
+
+
+def resolve_search_string_to_nzb(
+    search_string: str,
+    created_at_iso: str,
+    password: str = "",
+) -> tuple[bytes, str]:
+    errors: list[str] = []
+    for name, fn in [
+        ("NZBIndex", lambda: _resolve_via_nzbindex(search_string)),
+        ("Binsearch", lambda: _resolve_via_binsearch(search_string)),
+        ("Direct NNTP", lambda: _resolve_via_direct_nntp(search_string, created_at_iso, password)),
+    ]:
+        try:
+            nzb_bytes, source = fn()
+            if nzb_bytes and _is_valid_nzb_bytes(nzb_bytes):
+                return inject_nzb_password(nzb_bytes, password), source
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+
+    err_tail = f" ({'; '.join(errors)})" if errors else ""
+    raise RuntimeError(
+        f"Could not locate Usenet articles for search token '{search_string}' across NZBIndex, Binsearch, or Direct NNTP{err_tail}."
+    )
+
+
+# ---------------------------------------------------------------------------
+# SABnzbd Integration & Post-Download Plex Audiobook Organizer
+# ---------------------------------------------------------------------------
+
+def submit_nzb_to_sabnzbd(nzb_bytes: bytes, nzb_filename: str, password: str = "") -> str:
+    cfg = get_sab_and_nntp_config()
+    api_key = cfg["sab_api_key"]
+    if not api_key:
+        raise RuntimeError("SABnzbd API key not configured.")
+
+    boundary = f"----PlexAudiobookBoundary{secrets.token_hex(12)}"
+    safe_name = re.sub(r'["\r\n]+', "", nzb_filename)
+    if not safe_name.lower().endswith(".nzb"):
+        safe_name += ".nzb"
+
+    parts: list[bytes] = []
+
+    def _add_field(name: str, val: str) -> None:
+        parts.append(f"--{boundary}\r\n".encode("utf-8"))
+        parts.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        parts.append(f"{val}\r\n".encode("utf-8"))
+
+    _add_field("mode", "addfile")
+    _add_field("output", "json")
+    _add_field("apikey", api_key)
+    _add_field("cat", SABNZBD_CATEGORY)
+    _add_field("nzbname", safe_name)
+    if password:
+        _add_field("password", password)
+
+    parts.append(f"--{boundary}\r\n".encode("utf-8"))
+    parts.append(
+        f'Content-Disposition: form-data; name="name"; filename="{safe_name}"\r\n'.encode("utf-8")
+    )
+    parts.append(b"Content-Type: application/x-nzb\r\n\r\n")
+    parts.append(nzb_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    req = urllib.request.Request(
+        f"{SABNZBD_URL}/api",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+
+    nzo_ids = res.get("nzo_ids") or []
+    if not res.get("status") or not nzo_ids:
+        raise RuntimeError(f"SABnzbd rejected NZB submission: {res}")
+    return str(nzo_ids[0])
+
+
+def sab_api_get(mode: str, extra: dict[str, str] | None = None) -> dict[str, Any]:
+    cfg = get_sab_and_nntp_config()
+    params = {"mode": mode, "output": "json", "apikey": cfg["sab_api_key"]}
+    if extra:
+        params.update(extra)
+    url = f"{SABNZBD_URL}/api?" + urllib.parse.urlencode(params)
+    with urllib.request.urlopen(url, timeout=12) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def map_sab_path_to_host(sab_path: str) -> Path:
+    p = str(sab_path or "").strip()
+    for prefix, host_prefix in SAB_PATH_MAPPINGS:
+        if p.startswith(prefix):
+            return Path(host_prefix + p[len(prefix):])
+        if p == prefix.rstrip("/"):
+            return Path(host_prefix.rstrip("/"))
+    return Path(p)
+
+
+def format_target_book_folder(job: dict[str, Any]) -> tuple[str, str]:
+    author_dir = LIBRARY_INDEX.resolve_author_dir_name(job.get("author") or "Unknown Author")
+    title = sanitize_path_component(job.get("title") or job.get("rawTitle") or "Audiobook")
+    series = sanitize_path_component(job.get("series") or "") if job.get("series") else ""
+    snum = str(job.get("seriesNum") or "").strip()
+    year = str(job.get("year") or "").strip()
+
+    if series and snum:
+        if snum.isdigit():
+            snum_fmt = f"{int(snum):02d}"
+        else:
+            snum_fmt = sanitize_path_component(snum)
+        folder = f"{series} {snum_fmt} - {title}"
+    else:
+        folder = title
+
+    if year and f"({year})" not in folder:
+        folder = f"{folder} ({year})"
+    return author_dir, sanitize_path_component(folder)
+
+
+def _find_files_by_ext(root: Path, exts: set[str]) -> list[Path]:
+    out: list[Path] = []
+    if not root.exists():
+        return out
+    if root.is_file():
+        return [root] if root.suffix.lower() in exts else []
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.suffix.lower() in exts:
+            out.append(p)
+    return out
+
+
+def _fallback_extract_archives(src_dir: Path, password: str) -> None:
+    archives = _find_files_by_ext(src_dir, ARCHIVE_EXTS)
+    if not archives:
+        return
+    # Prefer .part01.rar / .part1.rar or non-.partXX.rar primary volumes
+    primary: list[Path] = []
+    for a in archives:
+        low = a.name.lower()
+        m_part = re.search(r"\.part0*(\d+)\.rar$", low)
+        if m_part and int(m_part.group(1)) != 1:
+            continue
+        primary.append(a)
+
+    extract_dir = src_dir / "_extracted"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    for arch in primary:
+        ext = arch.suffix.lower()
+        if ext == ".rar" and shutil.which("unrar"):
+            pw_arg = f"-p{password}" if password else "-p-"
+            subprocess.run(
+                ["unrar", "x", "-o+", "-y", pw_arg, str(arch), str(extract_dir) + "/"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=600,
+                check=False,
+            )
+        else:
+            seven = shutil.which("7zz") or shutil.which("7z")
+            if seven:
+                cmd = [seven, "x", "-aoa", "-y"]
+                if password:
+                    cmd.append(f"-p{password}")
+                cmd.extend([f"-o{extract_dir}", str(arch)])
+                subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=600,
+                    check=False,
+                )
+
+
+def trigger_plex_audiobook_scan(dest_dir: Path) -> None:
+    cfg = get_plex_server_config()
+    tok = cfg["token"]
+    if not tok:
+        return
+    rel = dest_dir.relative_to(PLEX_AUDIOBOOKS_DIR)
+    plex_path = f"{PLEX_CONTAINER_AUDIOBOOKS_PREFIX}/{rel.as_posix()}"
+    for url in [
+        f"{PLEX_URL}/library/sections/{PLEX_AUDIOBOOK_SECTION_ID}/refresh?path={urllib.parse.quote(plex_path)}&X-Plex-Token={urllib.parse.quote(tok)}",
+        f"{PLEX_URL}/library/sections/{PLEX_AUDIOBOOK_SECTION_ID}/refresh?X-Plex-Token={urllib.parse.quote(tok)}",
+    ]:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                resp.read()
+        except Exception as exc:
+            print(f"[PLEX SCAN WARN] {exc}", file=sys.stderr)
+
+
+def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -> str:
+    if not host_storage.exists():
+        raise RuntimeError(f"SABnzbd completed path not found on host: {host_storage}")
+
+    audio_files = _find_files_by_ext(host_storage, AUDIO_EXTS)
+    if not audio_files:
+        _fallback_extract_archives(host_storage, str(job.get("archivePassword") or ""))
+        audio_files = _find_files_by_ext(host_storage, AUDIO_EXTS)
+
+    if not audio_files:
+        raise RuntimeError("Download completed, but no audio files (.m4b/.mp3/.flac) were found after extraction.")
+
+    author_dir_name, book_dir_name = format_target_book_folder(job)
+    dest_dir = PLEX_AUDIOBOOKS_DIR / author_dir_name / book_dir_name
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    # Determine common parent of audio files so multi-disc or multi-book subfolders stay neat
+    audio_parents = {p.parent for p in audio_files}
+    base_root = Path(os.path.commonpath([str(p) for p in audio_files]))
+    if base_root.is_file():
+        base_root = base_root.parent
+
+    moved_count = 0
+    for af in audio_files:
+        rel = af.relative_to(base_root) if len(audio_parents) > 1 else Path(af.name)
+        target = dest_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(af), str(target))
+        moved_count += 1
+
+    # Bring over companion cover art & metadata files
+    for extra in _find_files_by_ext(host_storage, IMAGE_EXTS | META_EXTS):
+        target = dest_dir / extra.name
+        if not target.exists():
+            try:
+                shutil.move(str(extra), str(target))
+            except Exception:
+                pass
+
+    # Ensure cover.jpg exists for Plex
+    cover_target = dest_dir / "cover.jpg"
+    if not cover_target.exists():
+        existing_imgs = _find_files_by_ext(dest_dir, IMAGE_EXTS)
+        if existing_imgs:
+            best_img = max(existing_imgs, key=lambda p: p.stat().st_size)
+            try:
+                shutil.copy2(str(best_img), str(cover_target))
+            except Exception:
+                pass
+        elif job.get("rawCover"):
+            try:
+                creq = urllib.request.Request(
+                    str(job["rawCover"]),
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                with urllib.request.urlopen(creq, timeout=12) as cresp:
+                    ctype = (cresp.headers.get("Content-Type") or "").lower()
+                    cdata = cresp.read(8 * 1024 * 1024)
+                if ctype.startswith("image/") and len(cdata) > 512:
+                    cover_target.write_bytes(cdata)
+            except Exception:
+                pass
+
+    # Ensure readable permissions for Plex container
+    try:
+        for root, dirs, files in os.walk(dest_dir):
+            os.chmod(root, 0o775)
+            for d in dirs:
+                os.chmod(os.path.join(root, d), 0o775)
+            for f in files:
+                os.chmod(os.path.join(root, f), 0o664)
+    except Exception:
+        pass
+
+    # Clean up temporary SABnzbd completed directory so storage isn't duplicated
+    try:
+        if host_storage.is_dir() and PLEX_AUDIOBOOKS_DIR not in host_storage.parents:
+            shutil.rmtree(host_storage, ignore_errors=True)
+    except Exception:
+        pass
+
+    LIBRARY_INDEX.refresh(force=True)
+    trigger_plex_audiobook_scan(dest_dir)
+    return f"{author_dir_name}/{book_dir_name} ({moved_count} track{'s' if moved_count != 1 else ''})"
+
+
+# ---------------------------------------------------------------------------
+# Persistent Job Queue & Background Pipeline Worker
+# ---------------------------------------------------------------------------
+
+class JobManager:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if JOBS_FILE.exists():
+            try:
+                raw = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    for j in raw:
+                        if isinstance(j, dict) and j.get("jobId"):
+                            self.jobs[str(j["jobId"])] = j
+            except Exception:
+                pass
+
+    def _save(self) -> None:
+        with self._lock:
+            ordered = sorted(
+                self.jobs.values(),
+                key=lambda x: float(x.get("createdTs") or 0),
+                reverse=True,
+            )[:120]
+            tmp = JOBS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            tmp.replace(JOBS_FILE)
+
+    def public_view(self, job: dict[str, Any]) -> dict[str, Any]:
+        # Strip internal archivePassword from public API responses
+        return {k: v for k, v in job.items() if k not in ("archivePassword", "searchString")}
+
+    def list_public(self) -> list[dict[str, Any]]:
+        with self._lock:
+            ordered = sorted(
+                self.jobs.values(),
+                key=lambda x: float(x.get("createdTs") or 0),
+                reverse=True,
+            )[:40]
+            return [self.public_view(j) for j in ordered]
+
+    def update(self, job_id: str, **fields: Any) -> None:
+        with self._lock:
+            if job_id not in self.jobs:
+                return
+            self.jobs[job_id].update(fields)
+            self.jobs[job_id]["updatedAt"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            self._save()
+
+    def enqueue(self, discussion_id: str, requested_by: str) -> dict[str, Any]:
+        did = str(discussion_id).strip()
+        with self._lock:
+            for existing in self.jobs.values():
+                if (
+                    str(existing.get("discussionId")) == did
+                    and existing.get("state") in ("unlocking", "resolving_nzb", "downloading", "importing")
+                ):
+                    return self.public_view(existing)
+
+            job_id = f"job-{int(time.time())}-{secrets.token_hex(3)}"
+            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+            job = {
+                "jobId": job_id,
+                "discussionId": did,
+                "requestedBy": requested_by,
+                "createdTs": time.time(),
+                "createdAt": now_iso,
+                "updatedAt": now_iso,
+                "state": "unlocking",
+                "stageLabel": "Unlocking release on Flarum forum…",
+                "progress": 5,
+                "title": f"Release #{did}",
+                "author": "",
+                "series": "",
+                "seriesNum": "",
+                "year": "",
+                "cover": "",
+                "rawCover": "",
+                "nzbSource": "",
+                "sabNzoId": "",
+                "speed": "",
+                "eta": "",
+                "sizeText": "",
+                "plexPath": "",
+                "error": "",
+            }
+            self.jobs[job_id] = job
+            self._save()
+
+        t = threading.Thread(target=self._run_unlock_and_submit, args=(job_id,), daemon=True)
+        t.start()
+        return self.public_view(job)
+
+    def _run_unlock_and_submit(self, job_id: str) -> None:
+        try:
+            with self._lock:
+                did = str(self.jobs[job_id]["discussionId"])
+
+            unlocked = ABOOK.unlock_discussion(did)
+            self.update(
+                job_id,
+                title=unlocked.get("title") or unlocked.get("rawTitle") or f"Release #{did}",
+                rawTitle=unlocked.get("rawTitle") or "",
+                author=unlocked.get("author") or "",
+                series=unlocked.get("series") or "",
+                seriesNum=unlocked.get("seriesNum") or "",
+                year=unlocked.get("year") or "",
+                cover=unlocked.get("cover") or "",
+                rawCover=unlocked.get("rawCover") or "",
+                sizeText=unlocked.get("size") or "",
+                searchString=unlocked["search_string"],
+                archivePassword=unlocked["archive_password"],
+                state="resolving_nzb",
+                stageLabel="Thanked & unlocked! Building Usenet NZB…",
+                progress=18,
+            )
+
+            nzb_bytes, nzb_source = resolve_search_string_to_nzb(
+                unlocked["search_string"],
+                unlocked.get("createdAt") or "",
+                password=unlocked["archive_password"],
+            )
+
+            clean_nzb_title = sanitize_path_component(
+                f"{unlocked.get('author', '')} - {unlocked.get('title', '')}".strip(" -")
+                or f"abook-{did}"
+            )
+            nzo_id = submit_nzb_to_sabnzbd(
+                nzb_bytes,
+                f"{clean_nzb_title}.nzb",
+                password=unlocked["archive_password"],
+            )
+            self.update(
+                job_id,
+                nzbSource=nzb_source,
+                sabNzoId=nzo_id,
+                state="downloading",
+                stageLabel=f"Queued in SABnzbd via {nzb_source}",
+                progress=25,
+            )
+        except Exception as exc:
+            self.update(
+                job_id,
+                state="failed",
+                stageLabel="Pipeline failed",
+                error=str(exc),
+            )
+
+    def poll_sabnzbd_loop(self) -> None:
+        while True:
+            time.sleep(3.0)
+            try:
+                with self._lock:
+                    active = [
+                        dict(j)
+                        for j in self.jobs.values()
+                        if j.get("state") == "downloading" and j.get("sabNzoId")
+                    ]
+                if not active:
+                    continue
+
+                q_data = sab_api_get("queue")
+                h_data = sab_api_get("history", {"limit": "60"})
+                q_slots = {
+                    str(s.get("nzo_id")): s
+                    for s in ((q_data.get("queue") or {}).get("slots") or [])
+                }
+                h_slots = {
+                    str(s.get("nzo_id")): s
+                    for s in ((h_data.get("history") or {}).get("slots") or [])
+                }
+                global_speed = str((q_data.get("queue") or {}).get("speed") or "").strip()
+
+                for j in active:
+                    jid = j["jobId"]
+                    nzo = str(j["sabNzoId"])
+                    if nzo in q_slots:
+                        s = q_slots[nzo]
+                        pct_raw = float(s.get("percentage") or 0)
+                        mapped_pct = min(92, max(25, int(25 + pct_raw * 0.67)))
+                        status = str(s.get("status") or "Downloading")
+                        eta = str(s.get("timeleft") or "")
+                        mb_left = s.get("mbleft")
+                        mb_tot = s.get("mb")
+                        spd = f"{global_speed}/s" if global_speed and not global_speed.endswith("/s") else global_speed
+                        detail_lbl = f"SABnzbd {status}: {int(pct_raw)}%"
+                        if mb_tot:
+                            detail_lbl += f" ({mb_tot} MB)"
+                        self.update(
+                            jid,
+                            progress=mapped_pct,
+                            stageLabel=detail_lbl,
+                            speed=spd,
+                            eta=eta if eta and eta != "0:00:00" else "",
+                            sizeText=f"{mb_tot} MB" if mb_tot else j.get("sizeText", ""),
+                        )
+                    elif nzo in h_slots:
+                        hs = h_slots[nzo]
+                        hstatus = str(hs.get("status") or "")
+                        if hstatus in ("Queued", "QuickCheck", "Verifying", "Repairing", "Extracting", "Moving", "Running"):
+                            self.update(
+                                jid,
+                                progress=94,
+                                stageLabel=f"SABnzbd post-processing ({hstatus})…",
+                                speed="",
+                                eta="",
+                            )
+                        elif hstatus == "Completed":
+                            self.update(
+                                jid,
+                                state="importing",
+                                progress=96,
+                                stageLabel="Organizing tracks into Plex Audiobook Library…",
+                                speed="",
+                                eta="",
+                            )
+                            storage = map_sab_path_to_host(str(hs.get("storage") or ""))
+                            try:
+                                plex_rel = import_completed_download_to_plex(j, storage)
+                                self.update(
+                                    jid,
+                                    state="completed",
+                                    progress=100,
+                                    plexPath=plex_rel,
+                                    stageLabel=f"Added to Plex Audiobooks: {plex_rel}",
+                                )
+                            except Exception as imp_exc:
+                                self.update(
+                                    jid,
+                                    state="failed",
+                                    stageLabel="Import to Plex failed",
+                                    error=str(imp_exc),
+                                )
+                        elif hstatus == "Failed":
+                            fail_msg = str(hs.get("fail_message") or "SABnzbd reported download/unpack failure.")
+                            self.update(
+                                jid,
+                                state="failed",
+                                stageLabel="SABnzbd download failed",
+                                error=fail_msg,
+                                speed="",
+                                eta="",
+                            )
+            except Exception as exc:
+                print(f"[SAB POLL WARN] {exc}", file=sys.stderr)
+
+
+JOBS = JobManager()
+
+
+# ---------------------------------------------------------------------------
+# Safe Public Cover Proxy (avoids HTTP mixed-content warnings on HTTPS UI)
+# ---------------------------------------------------------------------------
+
+def _is_public_hostname(hostname: str) -> bool:
+    if not hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# HTTP API Server
+# ---------------------------------------------------------------------------
+
+class BooksAPIHandler(BaseHTTPRequestHandler):
+    server_version = "PlexAudiobookBridge/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0 or length > 256 * 1024:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _current_user(self) -> dict[str, Any] | None:
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return None
+        c = SimpleCookie()
+        try:
+            c.load(raw_cookie)
+        except Exception:
+            return None
+        morsel = c.get(SESSION_COOKIE_NAME)
+        if not morsel:
+            return None
+        return verify_session_token(morsel.value)
+
+    def _require_user(self) -> dict[str, Any] | None:
+        u = self._current_user()
+        if not u:
+            self._send_json(401, {"error": "Plex authentication required.", "authenticated": False})
+            return None
+        return u
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
+            ui_file = BASE_DIR / "static" / "index.html"
+            if ui_file.exists():
+                raw_html = ui_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw_html)))
+                self.end_headers()
+                self.wfile.write(raw_html)
+                return
+
+        if path == "/api/health":
+            self._send_json(200, {"ok": True, "service": "plex-audiobook-bridge"})
+            return
+
+        if path == "/api/auth/status":
+            u = self._current_user()
+            if not u:
+                self._send_json(200, {"authenticated": False})
+            else:
+                self._send_json(
+                    200,
+                    {
+                        "authenticated": True,
+                        "user": u,
+                        "library": LIBRARY_INDEX.stats(),
+                    },
+                )
+            return
+
+        if path == "/api/cover":
+            raw_u = (qs.get("u") or [""])[0].strip()
+            up = urllib.parse.urlparse(raw_u)
+            if up.scheme not in ("http", "https") or not _is_public_hostname(up.hostname or ""):
+                self._send_json(400, {"error": "Invalid cover URL."})
+                return
+            try:
+                req = urllib.request.Request(raw_u, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    ctype = resp.headers.get("Content-Type") or "image/jpeg"
+                    if not ctype.lower().startswith("image/"):
+                        self._send_json(400, {"error": "Not an image."})
+                        return
+                    img = resp.read(6 * 1024 * 1024)
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(img)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(img)
+            except Exception:
+                self.send_response(404)
+                self.end_headers()
+            return
+
+        user = self._require_user()
+        if not user:
+            return
+
+        try:
+            if path == "/api/discover":
+                data = ABOOK.discover()
+                data["jobs"] = JOBS.list_public()
+                self._send_json(200, data)
+            elif path == "/api/search":
+                q = (qs.get("q") or [""])[0]
+                sort = (qs.get("sort") or [""])[0]
+                items = ABOOK.search(q, sort=sort)
+                self._send_json(200, {"items": items, "query": q})
+            elif path.startswith("/api/book/"):
+                did = path.split("/api/book/", 1)[1].strip("/")
+                detail = ABOOK.get_discussion_detail(did)
+                detail.pop("contentHtml", None)
+                self._send_json(200, {"book": detail})
+            elif path == "/api/jobs":
+                self._send_json(
+                    200,
+                    {
+                        "jobs": JOBS.list_public(),
+                        "library": LIBRARY_INDEX.stats(),
+                    },
+                )
+            elif path == "/api/library":
+                self._send_json(
+                    200,
+                    {
+                        "stats": LIBRARY_INDEX.stats(),
+                        "books": LIBRARY_INDEX.list_books(),
+                    },
+                )
+            else:
+                self._send_json(404, {"error": "Endpoint not found."})
+        except Exception as exc:
+            self._send_json(500, {"error": str(exc)})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            if path == "/api/auth/plex/pin":
+                pin = create_plex_pin()
+                self._send_json(200, pin)
+                return
+
+            if path == "/api/auth/plex/verify":
+                body = self._read_json_body()
+                pin_id = str(body.get("pinId") or "").strip()
+                if not pin_id:
+                    self._send_json(400, {"error": "Missing pinId."})
+                    return
+                res = verify_plex_pin_and_authorize(pin_id)
+                if res.get("denied"):
+                    self._send_json(403, res)
+                    return
+                if res.get("authenticated") and res.get("cookie"):
+                    cookie_val = (
+                        f"{SESSION_COOKIE_NAME}={res['cookie']}; Path=/; "
+                        f"Max-Age={SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=Lax"
+                    )
+                    self._send_json(
+                        200,
+                        {"authenticated": True, "user": res["user"]},
+                        extra_headers={"Set-Cookie": cookie_val},
+                    )
+                    return
+                self._send_json(200, res)
+                return
+
+            if path == "/api/auth/logout":
+                clear_cookie = (
+                    f"{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
+                )
+                self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": clear_cookie})
+                return
+
+            user = self._require_user()
+            if not user:
+                return
+
+            if path == "/api/download":
+                body = self._read_json_body()
+                raw_target = str(body.get("discussionId") or body.get("url") or "").strip()
+                m_url = re.search(r"/d/(\d+)", raw_target, re.I)
+                did = m_url.group(1) if m_url else re.sub(r"^(\d+).*$", r"\1", raw_target)
+                if not did.isdigit():
+                    self._send_json(400, {"error": "Provide a valid Flarum forum release ID or URL."})
+                    return
+                job = JOBS.enqueue(did, requested_by=str(user.get("username") or "plex"))
+                self._send_json(200, {"job": job})
+                return
+
+            self._send_json(404, {"error": "Endpoint not found."})
+        except Exception as exc:
+            self._send_json(500, {"error": str(exc)})
+
+
+def main() -> None:
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Plex Audiobook Bridge — Invite-only Plex OAuth + Flarum Usenet unlock -> SABnzbd -> Plex Audiobooks daemon."
+    )
+    parser.add_argument("--host", default=BIND_HOST, help="Bind address (default: %(default)s)")
+    parser.add_argument("--port", type=int, default=PORT, help="HTTP port (default: %(default)s)")
+    args = parser.parse_args()
+
+    LIBRARY_INDEX.refresh(force=True)
+    poller = threading.Thread(target=JOBS.poll_sabnzbd_loop, daemon=True)
+    poller.start()
+    srv = ThreadingHTTPServer((args.host, args.port), BooksAPIHandler)
+    print(f"[plex-audiobook-bridge] Listening on http://{args.host}:{args.port}", file=sys.stderr)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Plex Audiobook Bridge</title>
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#04070e">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #03060d;
+      --panel: rgba(8, 15, 29, 0.84);
+      --panel-soft: rgba(12, 22, 42, 0.66);
+      --panel-hover: rgba(18, 34, 66, 0.78);
+      --border: rgba(70, 125, 210, 0.28);
+      --border-hi: rgba(0, 240, 255, 0.48);
+      --text: #e4f1ff;
+      --text-soft: #b6cde8;
+      --muted: #7696be;
+      --green: #00ff66;
+      --green-glow: rgba(0, 255, 102, 0.35);
+      --cyan: #00f0ff;
+      --cyan-glow: rgba(0, 240, 255, 0.35);
+      --amber: #ffb700;
+      --amber-glow: rgba(255, 183, 0, 0.35);
+      --red: #ff6b7a;
+      --plex: #e5a00d;
+      --font-mono: 'JetBrains Mono', monospace;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html {
+      color-scheme: dark;
+      background-color: var(--bg);
+      scrollbar-width: thin;
+      scrollbar-color: rgba(65, 115, 200, 0.28) #03060d;
+    }
+
+    body {
+      background:
+        radial-gradient(ellipse 75% 48% at 16% 0%, rgba(229, 160, 13, 0.10), transparent 55%),
+        radial-gradient(ellipse 70% 50% at 85% 10%, rgba(0, 240, 255, 0.09), transparent 55%),
+        radial-gradient(ellipse 65% 45% at 50% 95%, rgba(0, 255, 102, 0.06), transparent 50%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--font-mono);
+      min-height: 100vh;
+      padding: 22px 16px 68px;
+      line-height: 1.5;
+    }
+
+    .wrap { max-width: 1160px; margin: 0 auto; }
+
+    /* Top HUD */
+    .hud {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+      padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--panel); backdrop-filter: blur(14px); margin-bottom: 22px;
+      font-size: 0.76rem; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.03em; flex-wrap: wrap; }
+    .brand a { color: var(--muted); text-decoration: none; transition: color 0.15s; }
+    .brand a:hover { color: var(--cyan); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); display: inline-block; }
+    .dot.locked { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+    .hud-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .pill {
+      padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border);
+      background: rgba(0, 240, 255, 0.07); color: var(--cyan); font-size: 0.70rem; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .pill.ok { color: var(--green); border-color: rgba(0, 255, 102, 0.36); background: rgba(0, 255, 102, 0.09); }
+    .pill.amber { color: var(--amber); border-color: rgba(255, 183, 0, 0.38); background: rgba(255, 183, 0, 0.10); }
+    .user-chip {
+      display: inline-flex; align-items: center; gap: 7px; padding: 3px 10px 3px 5px;
+      border-radius: 999px; border: 1px solid rgba(229, 160, 13, 0.42);
+      background: rgba(229, 160, 13, 0.10); color: #ffe09e; font-size: 0.72rem; font-weight: 600;
+    }
+    .user-chip img { width: 20px; height: 20px; border-radius: 50%; object-fit: cover; }
+
+    /* Buttons */
+    .btn {
+      font-family: var(--font-mono); font-size: 0.75rem; font-weight: 700; cursor: pointer;
+      padding: 8px 14px; border-radius: 6px; border: 1px solid var(--border-hi);
+      background: rgba(0, 240, 255, 0.11); color: var(--cyan); transition: all 0.16s ease;
+      text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { background: rgba(0, 240, 255, 0.22); border-color: var(--cyan); transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.52; cursor: not-allowed; transform: none; }
+    .btn-green { border-color: rgba(0, 255, 102, 0.55); background: rgba(0, 255, 102, 0.13); color: var(--green); }
+    .btn-green:hover:not(:disabled) { background: rgba(0, 255, 102, 0.25); box-shadow: 0 0 16px rgba(0, 255, 102, 0.22); }
+    .btn-plex {
+      border-color: rgba(229, 160, 13, 0.75);
+      background: linear-gradient(135deg, rgba(229, 160, 13, 0.26), rgba(255, 183, 0, 0.14));
+      color: #ffd36a; font-size: 0.86rem; padding: 12px 22px;
+      box-shadow: 0 0 22px rgba(229, 160, 13, 0.18);
+    }
+    .btn-plex:hover:not(:disabled) {
+      background: linear-gradient(135deg, rgba(229, 160, 13, 0.40), rgba(255, 183, 0, 0.24));
+      border-color: #ffb700; color: #fff; box-shadow: 0 0 28px rgba(229, 160, 13, 0.34);
+    }
+    .btn-ghost { border-color: var(--border); background: rgba(255, 255, 255, 0.03); color: var(--text-soft); }
+    .btn-ghost:hover:not(:disabled) { border-color: var(--muted); color: #fff; background: rgba(255, 255, 255, 0.08); }
+    .btn-sm { padding: 5px 10px; font-size: 0.70rem; }
+
+    /* Auth Lock Screen */
+    .lock-wrap { max-width: 520px; margin: 64px auto; }
+    .lock-card {
+      border: 1px solid rgba(229, 160, 13, 0.38); border-radius: 12px;
+      background: linear-gradient(180deg, rgba(16, 20, 34, 0.92), rgba(8, 12, 22, 0.95));
+      backdrop-filter: blur(16px); padding: 34px 30px; text-align: center;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68), 0 0 32px rgba(229, 160, 13, 0.09);
+    }
+    .lock-badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px;
+      border-radius: 999px; font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em;
+      color: var(--amber); background: rgba(255, 183, 0, 0.12); border: 1px solid rgba(255, 183, 0, 0.35);
+      margin-bottom: 16px;
+    }
+    .lock-title { font-size: 1.35rem; font-weight: 800; color: #fff; margin-bottom: 10px; }
+    .lock-desc { font-size: 0.82rem; color: var(--text-soft); line-height: 1.6; margin-bottom: 24px; font-family: var(--font-sans); }
+    .lock-status { margin-top: 16px; font-size: 0.76rem; min-height: 1.3em; color: var(--muted); }
+    .lock-status.err { color: var(--red); }
+    .lock-status.ok { color: var(--green); }
+
+    /* Search Panel */
+    .search-card {
+      border: 1px solid var(--border); border-radius: 10px; background: var(--panel);
+      backdrop-filter: blur(14px); padding: 18px 20px; margin-bottom: 18px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+    }
+    .search-form { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .search-input-wrap { flex: 1; min-width: 240px; position: relative; }
+    .search-input {
+      width: 100%; background: rgba(3, 7, 16, 0.92); color: #fff;
+      border: 1px solid var(--border); border-radius: 7px; padding: 11px 14px;
+      font-family: var(--font-mono); font-size: 0.84rem; outline: none; transition: border-color 0.16s, box-shadow 0.16s;
+    }
+    .search-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(0, 240, 255, 0.12); }
+    .search-select {
+      background: rgba(3, 7, 16, 0.92); color: var(--text-soft);
+      border: 1px solid var(--border); border-radius: 7px; padding: 11px 12px;
+      font-family: var(--font-mono); font-size: 0.76rem; outline: none;
+    }
+    .search-hint {
+      margin-top: 9px; font-size: 0.71rem; color: var(--muted);
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    }
+
+    /* Pipeline Queue Panel */
+    .queue-panel {
+      border: 1px solid rgba(0, 240, 255, 0.34); border-radius: 10px;
+      background: linear-gradient(180deg, rgba(8, 20, 38, 0.88), rgba(6, 13, 26, 0.88));
+      padding: 16px 18px; margin-bottom: 20px;
+    }
+    .queue-hdr {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      margin-bottom: 12px; font-size: 0.78rem; font-weight: 700; color: var(--cyan);
+    }
+    .job-list { display: flex; flex-direction: column; gap: 10px; }
+    .job-row {
+      border: 1px solid var(--border); border-radius: 8px; background: rgba(3, 8, 18, 0.72);
+      padding: 12px 14px; display: grid; grid-template-columns: 44px 1fr auto; gap: 12px; align-items: center;
+    }
+    .job-thumb {
+      width: 44px; height: 60px; border-radius: 5px; object-fit: cover;
+      background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border);
+    }
+    .job-title { font-size: 0.83rem; font-weight: 700; color: #fff; }
+    .job-sub { font-size: 0.72rem; color: var(--text-soft); margin-top: 2px; }
+    .job-stage { font-size: 0.72rem; color: var(--cyan); margin-top: 5px; }
+    .job-stage.done { color: var(--green); }
+    .job-stage.err { color: var(--red); }
+    .prog-track {
+      width: 100%; height: 6px; background: rgba(255, 255, 255, 0.07);
+      border-radius: 999px; overflow: hidden; margin-top: 7px;
+    }
+    .prog-fill {
+      height: 100%; background: linear-gradient(90deg, var(--cyan), var(--green));
+      border-radius: 999px; transition: width 0.35s ease;
+    }
+    .prog-fill.err { background: var(--red); }
+    .job-meta-right { text-align: right; font-size: 0.70rem; color: var(--muted); display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+
+    /* Tabs */
+    .tabs {
+      display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px;
+      border-bottom: 1px solid var(--border); padding-bottom: 11px;
+    }
+    .tab-btn {
+      font-family: var(--font-mono); font-size: 0.74rem; font-weight: 700;
+      padding: 7px 14px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--panel-soft); color: var(--muted); cursor: pointer; transition: all 0.16s;
+    }
+    .tab-btn:hover { color: var(--text); border-color: var(--border-hi); }
+    .tab-btn.active {
+      color: var(--green); border-color: rgba(0, 255, 102, 0.55);
+      background: rgba(0, 255, 102, 0.11); box-shadow: 0 0 14px rgba(0, 255, 102, 0.14);
+    }
+
+    /* Book Grid */
+    .book-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      gap: 14px;
+    }
+    .book-card {
+      border: 1px solid var(--border); border-radius: 10px; background: var(--panel);
+      padding: 14px; display: grid; grid-template-columns: 92px 1fr; gap: 14px;
+      transition: border-color 0.16s, transform 0.16s, box-shadow 0.16s;
+      position: relative;
+    }
+    .book-card:hover {
+      border-color: var(--border-hi);
+      box-shadow: 0 8px 26px rgba(0, 0, 0, 0.5), 0 0 16px rgba(0, 240, 255, 0.10);
+      transform: translateY(-2px);
+    }
+    .book-cover-wrap {
+      width: 92px; height: 132px; border-radius: 6px; overflow: hidden;
+      border: 1px solid var(--border); background: linear-gradient(145deg, #0d182d, #070d19);
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+      position: relative;
+    }
+    .book-cover-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .cover-fallback {
+      padding: 8px; text-align: center; font-size: 0.64rem; color: var(--muted);
+      line-height: 1.3; word-break: break-word;
+    }
+    .book-body { display: flex; flex-direction: column; min-width: 0; justify-content: space-between; gap: 8px; }
+    .book-title {
+      font-family: var(--font-sans); font-size: 0.96rem; font-weight: 700; color: #fff;
+      line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .book-author { font-family: var(--font-sans); font-size: 0.80rem; color: var(--cyan); font-weight: 500; margin-top: 2px; }
+    .book-series { font-size: 0.71rem; color: var(--amber); margin-top: 2px; }
+    .spec-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+    .spec-tag {
+      font-size: 0.65rem; padding: 2px 6px; border-radius: 4px;
+      background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(120, 165, 230, 0.2);
+      color: var(--text-soft);
+    }
+    .spec-tag.in-plex {
+      background: rgba(0, 255, 102, 0.14); border-color: rgba(0, 255, 102, 0.48);
+      color: var(--green); font-weight: 700;
+    }
+    .book-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 4px; }
+
+    /* Existing Plex Vault Table */
+    .vault-filter { margin-bottom: 12px; max-width: 380px; }
+    .vault-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px;
+    }
+    .vault-item {
+      border: 1px solid var(--border); border-radius: 7px; background: var(--panel-soft);
+      padding: 10px 13px;
+    }
+    .vault-book { font-family: var(--font-sans); font-size: 0.84rem; font-weight: 600; color: #fff; }
+    .vault-author { font-size: 0.72rem; color: var(--green); margin-top: 2px; }
+
+    /* Detail Modal */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 1000; background: rgba(2, 5, 12, 0.84);
+      backdrop-filter: blur(10px); display: none; align-items: center; justify-content: center; padding: 18px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-box {
+      width: 100%; max-width: 680px; max-height: 88vh; overflow-y: auto;
+      border: 1px solid var(--border-hi); border-radius: 12px; background: #081020;
+      padding: 24px; box-shadow: 0 24px 70px rgba(0, 0, 0, 0.8);
+    }
+    .modal-top { display: grid; grid-template-columns: 120px 1fr; gap: 18px; margin-bottom: 16px; }
+    .modal-cover { width: 120px; height: 172px; border-radius: 8px; object-fit: cover; border: 1px solid var(--border); background: #0d182d; }
+    .modal-desc {
+      font-family: var(--font-sans); font-size: 0.85rem; color: var(--text-soft);
+      line-height: 1.65; white-space: pre-line; border-top: 1px solid var(--border);
+      padding-top: 14px; margin-top: 10px; max-height: 300px; overflow-y: auto;
+    }
+
+    .empty-state {
+      border: 1px dashed var(--border); border-radius: 10px; padding: 38px 20px;
+      text-align: center; color: var(--muted); font-size: 0.82rem;
+    }
+
+    @media (max-width: 600px) {
+      .book-grid { grid-template-columns: 1fr; }
+      .modal-top { grid-template-columns: 1fr; }
+      .job-row { grid-template-columns: 1fr; }
+      .job-thumb { display: none; }
+      .job-meta-right { align-items: flex-start; text-align: left; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- Top HUD -->
+    <header class="hud">
+      <div class="brand">
+        <span id="hud-dot" class="dot locked"></span>
+        <span>PLEX AUDIOBOOK BRIDGE</span>
+      </div>
+      <div class="hud-right">
+        <span id="vault-count-pill" class="pill ok" style="display:none;">PLEX VAULT: --</span>
+        <a href="https://app.plex.tv/desktop" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">OPEN PLEX &nearr;</a>
+        <div id="user-badge" style="display:none;"></div>
+        <button id="logout-btn" type="button" class="btn btn-ghost btn-sm" style="display:none;" onclick="signOut()">SIGN OUT</button>
+      </div>
+    </header>
+
+    <!-- Unauthenticated Invite-Only Plex Gate -->
+    <section id="auth-view" class="lock-wrap" style="display:none;">
+      <div class="lock-card">
+        <div class="lock-badge">&#9679; INVITE-ONLY // PLEX ENCLAVE</div>
+        <h1 class="lock-title">Plex Audiobook Bridge</h1>
+        <p class="lock-desc">
+          Search 112,000+ unabridged audiobooks, automatically unlock Usenet releases via your Flarum community,
+          download &amp; unpack through SABnzbd, and deliver straight into the <strong>Plex Audiobooks</strong> library.
+        </p>
+        <button id="plex-login-btn" type="button" class="btn btn-plex" onclick="startPlexLogin()">
+          SIGN IN WITH PLEX &rarr;
+        </button>
+        <div id="auth-msg" class="lock-status">Restricted to invited Plex Media Server members.</div>
+      </div>
+    </section>
+
+    <!-- Authenticated Workspace -->
+    <main id="app-view" style="display:none;">
+      <!-- Search Bar -->
+      <section class="search-card">
+        <form class="search-form" onsubmit="submitSearch(event)">
+          <div class="search-input-wrap">
+            <input
+              type="search"
+              id="search-input"
+              class="search-input"
+              placeholder="Search title, author, series, narrator — or paste a Flarum discussion URL..."
+              autocomplete="off"
+            >
+          </div>
+          <select id="search-sort" class="search-select" onchange="if(document.getElementById('search-input').value.trim()) submitSearch(event)">
+            <option value="">Sort: Relevance</option>
+            <option value="-createdAt">Sort: Newest</option>
+            <option value="-commentCount">Sort: Most Replies</option>
+          </select>
+          <button type="submit" id="search-btn" class="btn btn-green">SEARCH CATALOGUE</button>
+          <button type="button" id="clear-search-btn" class="btn btn-ghost" style="display:none;" onclick="clearSearch()">CLEAR</button>
+        </form>
+        <div class="search-hint">
+          <span>Engine: Flarum auto-thank &rarr; 3-tier NZB (NZBIndex / Binsearch / Direct NNTP) &rarr; SABnzbd &rarr; Plex</span>
+          <span>Shortcut: press <code>/</code> to focus search</span>
+        </div>
+      </section>
+
+      <!-- Active & Recent Pipeline Jobs -->
+      <section id="queue-panel" class="queue-panel" style="display:none;">
+        <div class="queue-hdr">
+          <span id="queue-title">&#9889; ACTIVE &amp; RECENT DOWNLOAD PIPELINE</span>
+          <span id="queue-sub" style="font-size:0.70rem;color:var(--muted);font-weight:400;">Auto-updating via SABnzbd</span>
+        </div>
+        <div id="job-list" class="job-list"></div>
+      </section>
+
+      <!-- Navigation Tabs -->
+      <nav class="tabs" aria-label="Catalogue Views">
+        <button type="button" class="tab-btn active" data-tab="top" onclick="switchTab('top')">TRENDING (30 DAYS)</button>
+        <button type="button" class="tab-btn" data-tab="recent" onclick="switchTab('recent')">NEW RELEASES</button>
+        <button type="button" class="tab-btn" data-tab="search" id="tab-search-btn" style="display:none;" onclick="switchTab('search')">SEARCH RESULTS</button>
+        <button type="button" class="tab-btn" data-tab="vault" id="tab-vault-btn" onclick="switchTab('vault')">IN PLEX VAULT</button>
+      </nav>
+
+      <!-- Content Container -->
+      <section id="catalogue-container">
+        <div class="empty-state">Loading audiobook catalogue&hellip;</div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Book Details Modal -->
+  <div id="detail-modal" class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+    <div class="modal-box" id="detail-modal-body"></div>
+  </div>
+
+  <script>
+    const state = {
+      user: null,
+      tab: 'top',
+      top: [],
+      recent: [],
+      searchResults: [],
+      lastQuery: '',
+      jobs: [],
+      vaultBooks: [],
+      vaultLoaded: false,
+      library: { authors: 0, books: 0 },
+      downloadingIds: new Set(),
+      pollTimer: null,
+    };
+
+    function esc(str) {
+      return String(str ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    async function api(path, opts = {}) {
+      const resp = await fetch(path, {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const err = new Error(data.error || `HTTP ${resp.status}`);
+        err.status = resp.status;
+        err.data = data;
+        throw err;
+      }
+      return data;
+    }
+
+    async function boot() {
+      try {
+        const st = await api('/api/auth/status');
+        if (st.authenticated) {
+          onAuthenticated(st.user, st.library);
+        } else {
+          showLocked();
+        }
+      } catch (e) {
+        showLocked('Backend unreachable — check tunnel status.');
+      }
+    }
+
+    function showLocked(msg = '') {
+      document.getElementById('hud-dot').className = 'dot locked';
+      document.getElementById('auth-view').style.display = 'block';
+      document.getElementById('app-view').style.display = 'none';
+      document.getElementById('user-badge').style.display = 'none';
+      document.getElementById('logout-btn').style.display = 'none';
+      document.getElementById('vault-count-pill').style.display = 'none';
+      if (msg) {
+        const el = document.getElementById('auth-msg');
+        el.textContent = msg;
+        el.className = 'lock-status err';
+      }
+    }
+
+    function updateLibraryCounters(lib) {
+      if (!lib) return;
+      state.library = lib;
+      const pill = document.getElementById('vault-count-pill');
+      pill.textContent = `PLEX VAULT: ${lib.books} BOOKS · ${lib.authors} AUTHORS`;
+      pill.style.display = 'inline-flex';
+      const vbtn = document.getElementById('tab-vault-btn');
+      if (vbtn) vbtn.textContent = `IN PLEX VAULT (${lib.books})`;
+    }
+
+    async function onAuthenticated(user, lib) {
+      state.user = user;
+      document.getElementById('hud-dot').className = 'dot';
+      document.getElementById('auth-view').style.display = 'none';
+      document.getElementById('app-view').style.display = 'block';
+      document.getElementById('logout-btn').style.display = 'inline-flex';
+
+      const badge = document.getElementById('user-badge');
+      const avatar = user.thumb ? `<img src="${esc(user.thumb)}" alt="">` : '';
+      const role = user.isOwner ? ' · OWNER' : '';
+      badge.innerHTML = `<span class="user-chip">${avatar}<span>${esc(user.username)}${role}</span></span>`;
+      badge.style.display = 'inline-flex';
+
+      if (lib) updateLibraryCounters(lib);
+
+      await loadDiscover();
+      scheduleJobPolling();
+    }
+
+    async function startPlexLogin() {
+      const btn = document.getElementById('plex-login-btn');
+      const msg = document.getElementById('auth-msg');
+      btn.disabled = true;
+      msg.className = 'lock-status';
+      msg.textContent = 'Requesting Plex OAuth handshake...';
+
+      // Open popup synchronously on click to avoid browser popup blockers
+      const popup = window.open('about:blank', 'plex_bridge_oauth', 'width=620,height=720,menubar=no,toolbar=no');
+
+      try {
+        const pin = await api('/api/auth/plex/pin', { method: 'POST', body: '{}' });
+        if (popup && !popup.closed) {
+          popup.location.href = pin.authUrl;
+        } else {
+          window.location.href = pin.authUrl;
+          return;
+        }
+        msg.innerHTML = `Complete sign-in in the Plex popup window (<a href="${esc(pin.authUrl)}" target="_blank" style="color:var(--amber)">open link manually</a> if hidden)...`;
+
+        const started = Date.now();
+        const timer = setInterval(async () => {
+          if (Date.now() - started > 300000) {
+            clearInterval(timer);
+            btn.disabled = false;
+            msg.className = 'lock-status err';
+            msg.textContent = 'Plex sign-in timed out. Click to try again.';
+            return;
+          }
+          try {
+            const res = await api('/api/auth/plex/verify', {
+              method: 'POST',
+              body: JSON.stringify({ pinId: pin.pinId }),
+            });
+            if (res.authenticated) {
+              clearInterval(timer);
+              if (popup && !popup.closed) popup.close();
+              msg.className = 'lock-status ok';
+              msg.textContent = 'Authenticated! Loading library...';
+              btn.disabled = false;
+              const st = await api('/api/auth/status');
+              onAuthenticated(st.user, st.library);
+            }
+          } catch (err) {
+            if (err.status === 403) {
+              clearInterval(timer);
+              if (popup && !popup.closed) popup.close();
+              btn.disabled = false;
+              msg.className = 'lock-status err';
+              msg.textContent = err.message || 'Your Plex account is not invited to this server.';
+            }
+          }
+        }, 1600);
+      } catch (e) {
+        if (popup && !popup.closed) popup.close();
+        btn.disabled = false;
+        msg.className = 'lock-status err';
+        msg.textContent = `Plex login error: ${e.message}`;
+      }
+    }
+
+    async function signOut() {
+      await api('/api/auth/logout', { method: 'POST', body: '{}' }).catch(() => {});
+      if (state.pollTimer) clearTimeout(state.pollTimer);
+      showLocked();
+    }
+
+    async function loadDiscover() {
+      const box = document.getElementById('catalogue-container');
+      try {
+        const data = await api('/api/discover');
+        state.top = data.top || [];
+        state.recent = data.recent || [];
+        state.jobs = data.jobs || [];
+        if (data.library) updateLibraryCounters(data.library);
+        renderJobs();
+        renderCurrentTab();
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state" style="color:var(--red)">Failed loading catalogue: ${esc(e.message)}</div>`;
+      }
+    }
+
+    async function submitSearch(e) {
+      if (e) e.preventDefault();
+      const input = document.getElementById('search-input');
+      const sort = document.getElementById('search-sort').value;
+      const q = input.value.trim();
+      if (!q) return;
+
+      // Direct Flarum discussion URL paste -> offer immediate search/preview
+      state.lastQuery = q;
+      document.getElementById('clear-search-btn').style.display = 'inline-flex';
+      const sbtn = document.getElementById('tab-search-btn');
+      sbtn.style.display = 'inline-flex';
+      switchTab('search', false);
+
+      const box = document.getElementById('catalogue-container');
+      box.innerHTML = `<div class="empty-state">Searching catalogue for <strong>${esc(q)}</strong>&hellip;</div>`;
+      const btn = document.getElementById('search-btn');
+      btn.disabled = true;
+
+      try {
+        const params = new URLSearchParams({ q });
+        if (sort) params.set('sort', sort);
+        const data = await api('/api/search?' + params.toString());
+        state.searchResults = data.items || [];
+        sbtn.textContent = `SEARCH RESULTS (${state.searchResults.length})`;
+        renderCurrentTab();
+      } catch (err) {
+        box.innerHTML = `<div class="empty-state" style="color:var(--red)">Search failed: ${esc(err.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function clearSearch() {
+      document.getElementById('search-input').value = '';
+      document.getElementById('clear-search-btn').style.display = 'none';
+      state.lastQuery = '';
+      switchTab('top');
+    }
+
+    async function switchTab(tab, renderNow = true) {
+      state.tab = tab;
+      document.querySelectorAll('.tab-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.tab === tab);
+      });
+      if (tab === 'vault' && !state.vaultLoaded) {
+        const box = document.getElementById('catalogue-container');
+        box.innerHTML = `<div class="empty-state">Scanning Plex Audiobook Library&hellip;</div>`;
+        try {
+          const res = await api('/api/library');
+          state.vaultBooks = res.books || [];
+          state.vaultLoaded = true;
+          if (res.stats) updateLibraryCounters(res.stats);
+        } catch (e) {
+          box.innerHTML = `<div class="empty-state" style="color:var(--red)">Failed reading library: ${esc(e.message)}</div>`;
+          return;
+        }
+      }
+      if (renderNow) renderCurrentTab();
+    }
+
+    function activeJobForDiscussion(did) {
+      return state.jobs.find(j =>
+        String(j.discussionId) === String(did) &&
+        ['unlocking', 'resolving_nzb', 'downloading', 'importing', 'completed'].includes(j.state)
+      );
+    }
+
+    function renderBookCard(b) {
+      const seriesLine = b.series
+        ? `<div class="book-series">${esc(b.series)}${b.seriesNum ? ' #' + esc(b.seriesNum) : ''}</div>`
+        : '';
+      const specs = [];
+      if (b.inPlex) specs.push(`<span class="spec-tag in-plex">&#10003; IN PLEX</span>`);
+      if (b.year) specs.push(`<span class="spec-tag">${esc(b.year)}</span>`);
+      if (b.narrator) specs.push(`<span class="spec-tag">&#127911; ${esc(b.narrator)}</span>`);
+      if (b.duration) specs.push(`<span class="spec-tag">${esc(b.duration)}</span>`);
+      if (b.size) specs.push(`<span class="spec-tag">${esc(b.size)}</span>`);
+      if (b.format) specs.push(`<span class="spec-tag">${esc(b.format.split(',')[0].slice(0, 26))}</span>`);
+      if (b.board) specs.push(`<span class="spec-tag">${esc(b.board)}</span>`);
+      if (b.thanks) specs.push(`<span class="spec-tag" style="color:var(--amber)">&#9733; ${Number(b.thanks).toLocaleString()}</span>`);
+
+      const coverHtml = b.cover
+        ? `<img src="${esc(b.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.innerHTML='<div class=cover-fallback>AUDIOBOOK</div>'">`
+        : `<div class="cover-fallback">${esc(b.title || 'AUDIOBOOK')}</div>`;
+
+      const job = activeJobForDiscussion(b.id);
+      let actionBtn = '';
+      if (job && job.state !== 'completed') {
+        actionBtn = `<button type="button" class="btn btn-sm" disabled>${esc(job.state.toUpperCase())} (${job.progress || 0}%)</button>`;
+      } else if (job && job.state === 'completed') {
+        actionBtn = `<button type="button" class="btn btn-green btn-sm" disabled>&#10003; ADDED TO PLEX</button>`;
+      } else if (state.downloadingIds.has(String(b.id))) {
+        actionBtn = `<button type="button" class="btn btn-sm" disabled>STARTING&hellip;</button>`;
+      } else {
+        const lbl = b.inPlex ? 'RE-DOWNLOAD TO PLEX' : 'UNLOCK &amp; SEND TO PLEX';
+        const cls = b.inPlex ? 'btn btn-ghost btn-sm' : 'btn btn-green btn-sm';
+        actionBtn = `<button type="button" class="${cls}" onclick="triggerDownload('${esc(b.id)}')">${lbl}</button>`;
+      }
+
+      return `
+        <article class="book-card">
+          <div class="book-cover-wrap">${coverHtml}</div>
+          <div class="book-body">
+            <div>
+              <div class="book-title" title="${esc(b.rawTitle || b.title)}">${esc(b.title || b.rawTitle)}</div>
+              ${b.author ? `<div class="book-author">${esc(b.author)}</div>` : ''}
+              ${seriesLine}
+              <div class="spec-tags">${specs.join('')}</div>
+            </div>
+            <div class="book-actions">
+              ${actionBtn}
+              <button type="button" class="btn btn-ghost btn-sm" onclick="openBookDetails('${esc(b.id)}')">DETAILS</button>
+            </div>
+          </div>
+        </article>
+      `;
+    }
+
+    function renderVaultView(filterText = '') {
+      const q = filterText.trim().toLowerCase();
+      const filtered = q
+        ? state.vaultBooks.filter(x => x.author.toLowerCase().includes(q) || x.folder.toLowerCase().includes(q))
+        : state.vaultBooks;
+      const itemsHtml = filtered.length
+        ? `<div class="vault-grid">${filtered.map(x => `
+            <div class="vault-item">
+              <div class="vault-book">${esc(x.folder)}</div>
+              <div class="vault-author">${esc(x.author)}</div>
+            </div>
+          `).join('')}</div>`
+        : `<div class="empty-state">No audiobooks in Plex match "${esc(filterText)}".</div>`;
+
+      const box = document.getElementById('catalogue-container');
+      const existingInput = document.getElementById('vault-filter-input');
+      if (existingInput) {
+        document.getElementById('vault-results-wrap').innerHTML = itemsHtml;
+        return;
+      }
+      box.innerHTML = `
+        <div class="vault-filter">
+          <input type="search" id="vault-filter-input" class="search-input" placeholder="Filter ${state.vaultBooks.length} Plex audiobooks by author or title..." oninput="renderVaultView(this.value)">
+        </div>
+        <div id="vault-results-wrap">${itemsHtml}</div>
+      `;
+    }
+
+    function renderCurrentTab() {
+      const box = document.getElementById('catalogue-container');
+      if (state.tab === 'vault') {
+        const curFilter = document.getElementById('vault-filter-input')?.value || '';
+        renderVaultView(curFilter);
+        return;
+      }
+
+      const list = state.tab === 'top'
+        ? state.top
+        : state.tab === 'recent'
+          ? state.recent
+          : state.searchResults;
+
+      if (!list || list.length === 0) {
+        const msg = state.tab === 'search'
+          ? `No audiobook releases matched "${esc(state.lastQuery)}". Try author last name or main title.`
+          : 'No releases found.';
+        box.innerHTML = `<div class="empty-state">${msg}</div>`;
+        return;
+      }
+
+      box.innerHTML = `<div class="book-grid">${list.map(renderBookCard).join('')}</div>`;
+    }
+
+    function renderJobs() {
+      const panel = document.getElementById('queue-panel');
+      const container = document.getElementById('job-list');
+      if (!state.jobs || state.jobs.length === 0) {
+        panel.style.display = 'none';
+        return;
+      }
+      panel.style.display = 'block';
+      container.innerHTML = state.jobs.slice(0, 8).map(j => {
+        const isDone = j.state === 'completed';
+        const isErr = j.state === 'failed';
+        const stageCls = isDone ? 'job-stage done' : isErr ? 'job-stage err' : 'job-stage';
+        const stageTxt = isErr ? `${j.stageLabel}: ${j.error}` : j.stageLabel;
+        const thumb = j.cover
+          ? `<img class="job-thumb" src="${esc(j.cover)}" alt="" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
+          : `<div class="job-thumb"></div>`;
+        const metaBits = [];
+        if (j.nzbSource) metaBits.push(`<span class="pill">${esc(j.nzbSource)}</span>`);
+        if (j.speed) metaBits.push(`<span>${esc(j.speed)}</span>`);
+        if (j.eta) metaBits.push(`<span>ETA ${esc(j.eta)}</span>`);
+        if (j.requestedBy) metaBits.push(`<span>by ${esc(j.requestedBy)}</span>`);
+
+        return `
+          <div class="job-row">
+            ${thumb}
+            <div>
+              <div class="job-title">${esc(j.title)} ${j.author ? `<span style="color:var(--muted);font-weight:400;">&mdash; ${esc(j.author)}</span>` : ''}</div>
+              <div class="${stageCls}">${esc(stageTxt)}</div>
+              <div class="prog-track">
+                <div class="prog-fill ${isErr ? 'err' : ''}" style="width:${isErr ? 100 : (j.progress || 5)}%"></div>
+              </div>
+            </div>
+            <div class="job-meta-right">${metaBits.join('')}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function triggerDownload(did) {
+      state.downloadingIds.add(String(did));
+      renderCurrentTab();
+      try {
+        const res = await api('/api/download', {
+          method: 'POST',
+          body: JSON.stringify({ discussionId: String(did) }),
+        });
+        if (res.job) {
+          state.jobs = [res.job, ...state.jobs.filter(x => x.jobId !== res.job.jobId)];
+          renderJobs();
+        }
+        closeModal();
+        scheduleJobPolling(true);
+      } catch (e) {
+        alert(`Failed starting download: ${e.message}`);
+      } finally {
+        state.downloadingIds.delete(String(did));
+        renderCurrentTab();
+      }
+    }
+
+    function scheduleJobPolling(immediate = false) {
+      if (state.pollTimer) clearTimeout(state.pollTimer);
+      const hasActive = state.jobs.some(j => ['unlocking', 'resolving_nzb', 'downloading', 'importing'].includes(j.state));
+      const delay = immediate ? 1200 : (hasActive ? 2500 : 15000);
+      state.pollTimer = setTimeout(async () => {
+        try {
+          const data = await api('/api/jobs');
+          const prevCompleted = state.jobs.filter(j => j.state === 'completed').length;
+          state.jobs = data.jobs || [];
+          const nowCompleted = state.jobs.filter(j => j.state === 'completed').length;
+          if (data.library) updateLibraryCounters(data.library);
+          renderJobs();
+          if (nowCompleted !== prevCompleted || hasActive) {
+            state.vaultLoaded = false;
+            renderCurrentTab();
+          }
+        } catch (e) {}
+        scheduleJobPolling(false);
+      }, delay);
+    }
+
+    async function openBookDetails(did) {
+      const modal = document.getElementById('detail-modal');
+      const body = document.getElementById('detail-modal-body');
+      modal.classList.add('open');
+      body.innerHTML = `<div class="empty-state">Loading release specifications&hellip;</div>`;
+      try {
+        const res = await api(`/api/book/${encodeURIComponent(did)}`);
+        const b = res.book;
+        const rows = [
+          ['Author', b.author],
+          ['Series', b.series ? `${b.series}${b.seriesNum ? ' #' + b.seriesNum : ''}` : ''],
+          ['Narrator', b.narrator],
+          ['Year', b.year],
+          ['Publisher', b.publisher],
+          ['Duration', b.duration],
+          ['Format', b.format],
+          ['Total Size', b.size],
+          ['Chapters', b.chapters],
+          ['Genre / Board', b.board],
+          ['Community Thanks', b.thanks ? `${b.thanks.toLocaleString()} ★` : ''],
+        ].filter(([, v]) => v);
+
+        body.innerHTML = `
+          <div class="modal-top">
+            ${b.cover ? `<img class="modal-cover" src="${esc(b.cover)}" alt="" referrerpolicy="no-referrer">` : `<div class="modal-cover"></div>`}
+            <div>
+              <h2 style="font-family:var(--font-sans);font-size:1.2rem;color:#fff;margin-bottom:6px;">${esc(b.title || b.rawTitle)}</h2>
+              <div style="font-size:0.75rem;color:var(--muted);margin-bottom:12px;">${esc(b.rawTitle)}</div>
+              <div style="display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:0.76rem;margin-bottom:16px;">
+                ${rows.map(([k, v]) => `<span style="color:var(--muted)">${esc(k)}:</span><span style="color:var(--text)">${esc(v)}</span>`).join('')}
+              </div>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-green" onclick="triggerDownload('${esc(b.id)}')">
+                  ${b.inPlex ? 'RE-DOWNLOAD TO PLEX' : 'UNLOCK &amp; SEND TO PLEX'}
+                </button>
+                <button type="button" class="btn btn-ghost" onclick="closeModal()">CLOSE</button>
+              </div>
+            </div>
+          </div>
+          ${b.description ? `<div class="modal-desc">${esc(b.description)}</div>` : ''}
+        `;
+      } catch (e) {
+        body.innerHTML = `<div class="empty-state" style="color:var(--red)">Failed loading details: ${esc(e.message)}</div>`;
+      }
+    }
+
+    function closeModal() {
+      document.getElementById('detail-modal').classList.remove('open');
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeModal();
+      if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+        const inp = document.getElementById('search-input');
+        if (inp && inp.offsetParent !== null) {
+          e.preventDefault();
+          inp.focus();
+        }
+      }
+    });
+
+    boot();
+  </script>
+</body>
+</html>

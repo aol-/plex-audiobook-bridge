@@ -84,6 +84,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_FILE = DATA_DIR / "jobs.json"
 ABOOK_COOKIE_FILE = DATA_DIR / "forum_cookies.json"
+FIRST_ED_CACHE_FILE = DATA_DIR / "first_edition_covers.json"
 SECRET_FILE = DATA_DIR / "session_secret"
 CLIENT_ID_FILE = DATA_DIR / "plex_client_id"
 
@@ -335,7 +336,7 @@ def _plex_headers(token: str = "") -> dict[str, str]:
         "X-Plex-Version": "1.0.0",
         "X-Plex-Client-Identifier": PLEX_CLIENT_ID,
         "X-Plex-Platform": "Web",
-        "User-Agent": "Plex-Audiobook-Bridge/1.0",
+        "User-Agent": "Plex-Audiobook-Bridge/1.2",
     }
     if token:
         h["X-Plex-Token"] = token
@@ -412,7 +413,7 @@ def _refresh_plex_acl(force: bool = False) -> dict[str, Any]:
             try:
                 req = urllib.request.Request(
                     f"https://plex.tv/api/servers/{mid}/shared_servers",
-                    headers={"X-Plex-Token": srv_tok, "User-Agent": "Plex-Audiobook-Bridge/1.0"},
+                    headers={"X-Plex-Token": srv_tok, "User-Agent": "Plex-Audiobook-Bridge/1.2"},
                 )
                 with urllib.request.urlopen(req, timeout=12) as resp:
                     sroot = ET.fromstring(resp.read().decode("utf-8", errors="ignore"))
@@ -625,7 +626,7 @@ class LibraryIndex:
 
     def list_books(self) -> list[dict[str, str]]:
         self.refresh(False)
-        return list(self._books)
+        return [dict(b) for b in self._books]
 
     def resolve_author_dir_name(self, author: str) -> str:
         self.refresh(False)
@@ -1230,8 +1231,8 @@ class AbookClient:
             }
 
         return {
-            "top": [_fmt_card(x) for x in (top_raw.get("items") or [])],
-            "recent": [_fmt_card(x) for x in (rec_raw.get("items") or [])],
+            "top": enrich_books_with_first_edition([_fmt_card(x) for x in (top_raw.get("items") or [])]),
+            "recent": enrich_books_with_first_edition([_fmt_card(x) for x in (rec_raw.get("items") or [])]),
             "library": LIBRARY_INDEX.stats(),
         }
 
@@ -1555,8 +1556,8 @@ class AbookClient:
         return {
             "series": sname,
             "author": canon_author,
-            "books": grouped,
-            "collections": collections,
+            "books": enrich_books_with_first_edition(grouped),
+            "collections": enrich_books_with_first_edition(collections),
             "totalBooks": len(grouped),
             "inPlexCount": in_plex_cnt,
             "missingCount": max(0, len(grouped) - in_plex_cnt),
@@ -1627,8 +1628,8 @@ class AbookClient:
         return {
             "author": aname,
             "seriesList": series_list,
-            "books": grouped,
-            "collections": collections,
+            "books": enrich_books_with_first_edition(grouped),
+            "collections": enrich_books_with_first_edition(collections),
             "totalBooks": len(grouped),
             "inPlexCount": in_plex_cnt,
             "missingCount": max(0, len(grouped) - in_plex_cnt),
@@ -1645,7 +1646,7 @@ class AbookClient:
             did = m_url.group(1) if m_url else q
             detail = self.get_discussion_detail(did)
             detail.pop("contentHtml", None)
-            return [detail] if detail else []
+            return enrich_books_with_first_edition([detail], blocking=True) if detail else []
 
         params: dict[str, str] = {
             "filter[q]": q,
@@ -1656,7 +1657,7 @@ class AbookClient:
             params["sort"] = sort
 
         doc = self.api_request("GET", "/api/discussions?" + urllib.parse.urlencode(params))
-        return self._parse_discussions_document(doc)
+        return enrich_books_with_first_edition(self._parse_discussions_document(doc))
 
     def get_discussion_detail(self, discussion_id: str) -> dict[str, Any]:
         doc = self.api_request("GET", f"/api/discussions/{urllib.parse.quote(str(discussion_id))}")
@@ -1737,6 +1738,448 @@ def proxy_cover_url(raw_url: str) -> str:
     if raw_url.startswith("http://"):
         return f"/api/cover?u={urllib.parse.quote(raw_url, safe='')}"
     return raw_url
+
+
+# ---------------------------------------------------------------------------
+# 2-Tier First-Edition Book Cover Resolver (Wikipedia Infobox + Open Library)
+# ---------------------------------------------------------------------------
+
+COVER_LOOKUP_UA = "PlexAudiobookFirstEditionResolver/1.2 (https://openlibrary.org)"
+_EDITION_NOISE_RE = re.compile(
+    r"\s*[\(\[]\s*(?:\d{4}\s*version|unabridged|abridged|repost|retail|graphic\s*audio|\d{4}(?:/\d{4})?)\s*[\)\]]\s*",
+    re.I,
+)
+_WIKI_DISAMBIG_RE = re.compile(
+    r"\s*\((?:[^)]*\b(?:novel|book|novella|short\s+story|collection|anthology|series)\b[^)]*)\)\s*$",
+    re.I,
+)
+_WIKI_INFOBOX_BOOK_RE = re.compile(
+    r"\{\{\s*Infobox\s+(?:book|short\s+story|anthology|light\s+novel)\b",
+    re.I,
+)
+_BAD_WIKI_IMAGE_RE = re.compile(
+    r"(?:no_cover|nocover|book_template|question_book|placeholder|blank|replace_this|red_pog|\.svg(?:$|\?))",
+    re.I,
+)
+
+
+def clean_book_lookup_title(raw_title: str) -> str:
+    t = html_mod.unescape(str(raw_title or "")).strip()
+    t = TRAILING_BRACE_RE.sub("", t).strip()
+    t = _EDITION_NOISE_RE.sub(" ", t).strip(" -–—:")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def _norm_compare_title(raw: str) -> str:
+    s = html_mod.unescape(str(raw or "")).lower()
+    s = re.sub(r"^(?:the|a|an)\s+", "", s.strip())
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    return s
+
+
+def _titles_equivalent(candidate: str, target: str) -> bool:
+    nc = _norm_compare_title(candidate)
+    nt = _norm_compare_title(target)
+    if not nc or not nt:
+        return False
+    if nc == nt:
+        return True
+    # Strip trailing parenthetical series labels e.g. "Chimaera (Well of Echoes)"
+    if "(" in candidate:
+        nc_paren = _norm_compare_title(re.sub(r"\s*\([^)]+\)\s*$", "", candidate))
+        if nc_paren and len(nc_paren) >= 4 and nc_paren == nt:
+            return True
+    # Match main title before subtitle colon (e.g. "The Dying Citizen: How...")
+    if ":" in target:
+        nt_short = _norm_compare_title(target.split(":", 1)[0])
+        if nt_short and len(nt_short) >= 4 and nc == nt_short:
+            return True
+    if ":" in candidate:
+        nc_short = _norm_compare_title(candidate.split(":", 1)[0])
+        if nc_short and len(nc_short) >= 4 and nc_short == nt:
+            return True
+    # Handle hyphenated franchise prefixes (e.g. "Star Trek - Picard - Firewall")
+    if " - " in target:
+        tail = _norm_compare_title(target.rsplit(" - ", 1)[-1])
+        head_removed = _norm_compare_title(target.replace(" - ", " "))
+        if nc == head_removed or (len(tail) >= 6 and tail in nc):
+            return True
+    # Tolerate minor internal article difference (e.g. "Way Between Worlds" vs "Way Between the Worlds")
+    nc_no_the = [w for w in nc.split() if w != "the"]
+    nt_no_the = [w for w in nt.split() if w != "the"]
+    if len(nt_no_the) >= 3 and nc_no_the == nt_no_the:
+        return True
+    return False
+
+
+def _author_surname_tokens(author: str) -> list[str]:
+    primary = re.split(r"\s*(?:,|&|/|\band\b|\bwith\b)\s*", str(author or ""), flags=re.I)[0]
+    toks = [t for t in normalize_author_key(primary).split() if len(t) >= 2]
+    if not toks:
+        return []
+    # Include last token (surname) and first token if >= 3 chars (for East Asian order e.g. Cixin Liu / Liu Cixin)
+    out = [toks[-1]]
+    if len(toks[0]) >= 3 and toks[0] not in out:
+        out.append(toks[0])
+    return out
+
+
+def _lookup_wikipedia_first_edition(
+    author: str,
+    clean_title: str,
+    series: str = "",
+) -> tuple[str, str]:
+    surnames = _author_surname_tokens(author)
+    queries: list[str] = []
+    if surnames:
+        queries.append(f'"{clean_title}" {surnames[0]}')
+    if series:
+        queries.append(f'"{clean_title}" "{series}"')
+    if not queries:
+        queries.append(f'"{clean_title}" novel')
+
+    candidate_titles: list[str] = []
+    for srq in queries:
+        su = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+            {
+                "action": "query",
+                "list": "search",
+                "srsearch": srq,
+                "srlimit": "4",
+                "format": "json",
+            }
+        )
+        req = urllib.request.Request(su, headers={"User-Agent": COVER_LOOKUP_UA})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            sdata = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        for h in (sdata.get("query") or {}).get("search") or []:
+            pt = str(h.get("title") or "").strip()
+            if pt and pt not in candidate_titles:
+                candidate_titles.append(pt)
+        if len(candidate_titles) >= 6:
+            break
+
+    if not candidate_titles:
+        return "", ""
+
+    pu = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+        {
+            "action": "query",
+            "titles": "|".join(candidate_titles[:6]),
+            "prop": "pageimages|revisions",
+            "piprop": "original|thumbnail",
+            "pithumbsize": "600",
+            "pilicense": "any",
+            "rvprop": "content",
+            "rvsection": "0",
+            "rvslots": "main",
+            "redirects": "1",
+            "format": "json",
+        }
+    )
+    preq = urllib.request.Request(pu, headers={"User-Agent": COVER_LOOKUP_UA})
+    with urllib.request.urlopen(preq, timeout=9) as presp:
+        pdata = json.loads(presp.read().decode("utf-8", errors="ignore"))
+
+    pages_by_title = {
+        str(p.get("title") or ""): p
+        for p in ((pdata.get("query") or {}).get("pages") or {}).values()
+    }
+    ordered_pages = [pages_by_title[t] for t in candidate_titles if t in pages_by_title]
+    for p in pages_by_title.values():
+        if p not in ordered_pages:
+            ordered_pages.append(p)
+
+    ser_norm = normalize_series_key(series)
+    for page in ordered_pages:
+        revs = page.get("revisions") or []
+        wikitext = (
+            ((revs[0].get("slots") or {}).get("main") or {}).get("*")
+            if revs
+            else ""
+        ) or ""
+        if not _WIKI_INFOBOX_BOOK_RE.search(wikitext):
+            continue
+
+        raw_ptitle = str(page.get("title") or "")
+        stripped_ptitle = _WIKI_DISAMBIG_RE.sub("", raw_ptitle).strip()
+        ibox_name_m = re.search(r"\|\s*name\s*=\s*([^\n|{}]+)", wikitext, re.I)
+        ibox_name = ibox_name_m.group(1).strip(" '\"") if ibox_name_m else ""
+
+        if not (
+            _titles_equivalent(stripped_ptitle, clean_title)
+            or (ibox_name and _titles_equivalent(ibox_name, clean_title))
+        ):
+            continue
+
+        wt_norm = normalize_author_key(wikitext[:2800])
+        author_ok = not surnames or any(sn in wt_norm.split() for sn in surnames)
+        series_ok = bool(ser_norm and len(ser_norm) >= 5 and ser_norm in wt_norm)
+        if not (author_ok or series_ok):
+            continue
+
+        img_src = (
+            (page.get("original") or {}).get("source")
+            or (page.get("thumbnail") or {}).get("source")
+            or ""
+        ).strip()
+        if not img_src or _BAD_WIKI_IMAGE_RE.search(img_src):
+            continue
+        img_src = img_src.split("?", 1)[0]
+        return img_src, "Wikipedia (1st Ed.)"
+
+    return "", ""
+
+
+def _lookup_openlibrary_first_edition(
+    author: str,
+    clean_title: str,
+    series: str = "",
+) -> tuple[str, str]:
+    surnames = _author_surname_tokens(author)
+    ser_norm = normalize_series_key(series)
+
+    search_attempts: list[dict[str, str]] = []
+    if surnames:
+        search_attempts.append({"title": clean_title, "author": surnames[0], "limit": "5"})
+    if " - " in clean_title and surnames:
+        search_attempts.append(
+            {"title": clean_title.rsplit(" - ", 1)[-1].strip(), "author": surnames[0], "limit": "5"}
+        )
+    if ser_norm:
+        search_attempts.append({"title": clean_title, "limit": "8"})
+    elif not search_attempts:
+        search_attempts.append({"title": clean_title, "limit": "5"})
+
+    matched_doc: dict[str, Any] | None = None
+    for params in search_attempts:
+        qparams = {
+            **params,
+            "fields": "key,title,author_name,first_publish_year,cover_i,subject",
+        }
+        url = "https://openlibrary.org/search.json?" + urllib.parse.urlencode(qparams)
+        req = urllib.request.Request(url, headers={"User-Agent": COVER_LOOKUP_UA})
+        with urllib.request.urlopen(req, timeout=9) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        fallback_doc: dict[str, Any] | None = None
+        for d in data.get("docs") or []:
+            dt_title = str(d.get("title") or "")
+            if re.match(r"^(?:summary|study\s+guide|analysis)\s+of\b", dt_title, re.I):
+                continue
+            if not _titles_equivalent(dt_title, clean_title):
+                continue
+            doc_authors = " ".join(normalize_author_key(a) for a in (d.get("author_name") or []))
+            auth_ok = not surnames or any(sn in doc_authors.split() for sn in surnames)
+            subj_blob = normalize_series_key(" ".join(str(x) for x in (d.get("subject") or [])[:25]))
+            ser_ok = bool(ser_norm and len(ser_norm) >= 5 and ser_norm in subj_blob)
+            if auth_ok or ("author" not in params and ser_ok):
+                if d.get("cover_i"):
+                    matched_doc = d
+                    break
+                if fallback_doc is None:
+                    fallback_doc = d
+        if not matched_doc and fallback_doc is not None:
+            matched_doc = fallback_doc
+        if matched_doc:
+            break
+
+    if not matched_doc or not matched_doc.get("key"):
+        return "", ""
+
+    wkey = str(matched_doc["key"])
+    first_pub = int(matched_doc.get("first_publish_year") or 0)
+    min_valid_yr = max(1800, first_pub - 1) if first_pub else 1800
+
+    ed_url = f"https://openlibrary.org{wkey}/editions.json?limit=80"
+    ereq = urllib.request.Request(ed_url, headers={"User-Agent": COVER_LOOKUP_UA})
+    candidates: list[tuple[int, int, int, int]] = []
+    try:
+        with urllib.request.urlopen(ereq, timeout=9) as eresp:
+            edata = json.loads(eresp.read().decode("utf-8", errors="ignore"))
+        for ent in edata.get("entries") or []:
+            covs = [c for c in (ent.get("covers") or []) if isinstance(c, int) and c > 0]
+            if not covs:
+                continue
+            fmt = str(ent.get("physical_format") or "").lower()
+            if re.search(r"audio|cd|mp3|cassette", fmt):
+                continue
+            langs = [str((l or {}).get("key") or "") for l in (ent.get("languages") or [])]
+            non_eng = 1 if (langs and not any(l.endswith("/eng") for l in langs)) else 0
+            pdate = str(ent.get("publish_date") or "")
+            ym = re.search(r"\b(18\d{2}|19\d{2}|20\d{2})\b", pdate)
+            eyr = int(ym.group(1)) if ym else 9998
+            if eyr < min_valid_yr:
+                eyr = 9998
+            fmt_rank = 0 if "hardcover" in fmt or "hardback" in fmt else (1 if "paperback" in fmt else 2)
+            candidates.append((non_eng, eyr, fmt_rank, covs[0]))
+    except Exception:
+        pass
+
+    if candidates:
+        candidates.sort()
+        _, best_yr, _, best_cid = candidates[0]
+        lbl = f"Open Library ({best_yr} Ed.)" if best_yr < 9000 else "Open Library (Print Ed.)"
+        return f"https://covers.openlibrary.org/b/id/{best_cid}-L.jpg?default=false", lbl
+
+    fallback_cid = matched_doc.get("cover_i")
+    if isinstance(fallback_cid, int) and fallback_cid > 0:
+        lbl = f"Open Library ({first_pub} Ed.)" if first_pub else "Open Library"
+        return f"https://covers.openlibrary.org/b/id/{fallback_cid}-L.jpg?default=false", lbl
+
+    return "", ""
+
+
+class FirstEditionCoverResolver:
+    NEG_TTL = 7 * 86400
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._cache: dict[str, dict[str, Any]] = {}
+        self._inflight: set[str] = set()
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        self._load()
+
+    def _load(self) -> None:
+        if FIRST_ED_CACHE_FILE.exists():
+            try:
+                raw = json.loads(FIRST_ED_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._cache = raw
+            except Exception:
+                pass
+
+    def _save(self) -> None:
+        with self._lock:
+            tmp = FIRST_ED_CACHE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
+            tmp.replace(FIRST_ED_CACHE_FILE)
+
+    @staticmethod
+    def make_key(author: str, title: str) -> str:
+        ct = clean_book_lookup_title(title)
+        return f"{normalize_author_key(author)}::{_norm_compare_title(ct)}"
+
+    def get_cached(self, author: str, title: str) -> dict[str, str] | None:
+        k = self.make_key(author, title)
+        if k.endswith("::"):
+            return {"url": "", "source": ""}
+        with self._lock:
+            ent = self._cache.get(k)
+            if not ent:
+                return None
+            if not ent.get("url") and time.time() - float(ent.get("ts") or 0) > self.NEG_TTL:
+                return None
+            return {"url": str(ent.get("url") or ""), "source": str(ent.get("source") or "")}
+
+    def resolve(self, author: str, title: str, series: str = "") -> dict[str, str]:
+        cached = self.get_cached(author, title)
+        if cached is not None:
+            return cached
+
+        ct = clean_book_lookup_title(title)
+        k = self.make_key(author, title)
+        if not ct or len(ct) < 2:
+            return {"url": "", "source": ""}
+
+        url, source = "", ""
+        try:
+            url, source = _lookup_wikipedia_first_edition(author, ct, series=series)
+        except Exception:
+            pass
+
+        if not url:
+            try:
+                url, source = _lookup_openlibrary_first_edition(author, ct, series=series)
+            except Exception:
+                pass
+
+        with self._lock:
+            self._cache[k] = {"url": url, "source": source, "ts": time.time()}
+            self._save()
+        return {"url": url, "source": source}
+
+    def warm_async(self, books: list[dict[str, Any]]) -> None:
+        for b in books:
+            author = str(b.get("author") or "").strip()
+            title = str(b.get("title") or "").strip()
+            series = str(b.get("series") or "").strip()
+            if not title or b.get("isCollection"):
+                continue
+            if self.get_cached(author, title) is not None:
+                continue
+            k = self.make_key(author, title)
+            with self._lock:
+                if k in self._inflight:
+                    continue
+                self._inflight.add(k)
+
+            def _task(a: str = author, t: str = title, s: str = series, key: str = k) -> None:
+                try:
+                    self.resolve(a, t, series=s)
+                finally:
+                    with self._lock:
+                        self._inflight.discard(key)
+
+            self._pool.submit(_task)
+
+    def fetch_cover_bytes(self, author: str, title: str, series: str = "") -> tuple[bytes, str]:
+        res = self.resolve(author, title, series=series)
+        url = res.get("url") or ""
+        if not url:
+            return b"", ""
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": COVER_LOOKUP_UA})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                data = resp.read(10 * 1024 * 1024)
+            if ctype.startswith("image/") and len(data) > 2048:
+                return data, res.get("source") or "First Edition"
+        except Exception:
+            pass
+        return b"", ""
+
+
+FIRST_ED_COVERS = FirstEditionCoverResolver()
+
+
+def enrich_books_with_first_edition(
+    items: list[dict[str, Any]],
+    blocking: bool = False,
+) -> list[dict[str, Any]]:
+    uncached: list[dict[str, Any]] = []
+    for it in items:
+        orig_cov = str(it.get("audiobookCover") or it.get("cover") or "")
+        it["audiobookCover"] = orig_cov
+        if it.get("isCollection"):
+            it.setdefault("firstEditionCover", "")
+            it.setdefault("firstEditionSource", "")
+            continue
+        author = str(it.get("author") or "")
+        title = str(it.get("title") or "")
+        series = str(it.get("series") or "")
+        cached = (
+            FIRST_ED_COVERS.resolve(author, title, series=series)
+            if blocking
+            else FIRST_ED_COVERS.get_cached(author, title)
+        )
+        if cached is not None:
+            fe_url = proxy_cover_url(cached["url"]) if cached["url"] else ""
+            it["firstEditionCover"] = fe_url
+            it["firstEditionSource"] = cached["source"] if fe_url else ""
+            it["firstEditionPending"] = False
+            if fe_url:
+                it["cover"] = fe_url
+        else:
+            it["firstEditionCover"] = ""
+            it["firstEditionSource"] = ""
+            it["firstEditionPending"] = True
+            uncached.append(it)
+
+    if uncached and not blocking:
+        FIRST_ED_COVERS.warm_async(uncached)
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -2308,6 +2751,69 @@ def trigger_plex_audiobook_scan(dest_dir: Path) -> None:
             print(f"[PLEX SCAN WARN] {exc}", file=sys.stderr)
 
 
+def push_plex_poster_for_folder(dest_dir: Path, cover_bytes: bytes) -> bool:
+    """Locate the Plex album matching dest_dir and upload cover_bytes as its active poster."""
+    if not cover_bytes or len(cover_bytes) < 1024:
+        return False
+    cfg = get_plex_server_config()
+    tok = cfg["token"]
+    if not tok:
+        return False
+    try:
+        rel = dest_dir.relative_to(PLEX_AUDIOBOOKS_DIR).as_posix()
+        target_container_dir = f"{PLEX_CONTAINER_AUDIOBOOKS_PREFIX}/{rel}"
+        hdr = {"Accept": "application/json", "X-Plex-Token": tok}
+        sreq = urllib.request.Request(
+            f"{PLEX_URL}/library/sections/{PLEX_AUDIOBOOK_SECTION_ID}/all?type=9",
+            headers=hdr,
+        )
+        with urllib.request.urlopen(sreq, timeout=12) as resp:
+            albums = (json.loads(resp.read().decode("utf-8")).get("MediaContainer") or {}).get("Metadata") or []
+
+        # Check matching artist/album candidates first for fast lookup
+        author_low = dest_dir.parent.name.lower()
+        ordered_albums = sorted(
+            albums,
+            key=lambda a: 0 if str(a.get("parentTitle") or "").lower() == author_low else 1,
+        )
+        for alb in ordered_albums:
+            rk = str(alb.get("ratingKey") or "")
+            if not rk:
+                continue
+            creq = urllib.request.Request(f"{PLEX_URL}/library/metadata/{rk}/children", headers=hdr)
+            with urllib.request.urlopen(creq, timeout=10) as cresp:
+                tracks = (json.loads(cresp.read().decode("utf-8")).get("MediaContainer") or {}).get("Metadata") or []
+            if not tracks:
+                continue
+            part_file = (
+                (((tracks[0].get("Media") or [{}])[0].get("Part") or [{}])[0]).get("file") or ""
+            )
+            if part_file and os.path.dirname(part_file) == target_container_dir:
+                ctype = "image/png" if cover_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+                preq = urllib.request.Request(
+                    f"{PLEX_URL}/library/metadata/{rk}/posters",
+                    data=cover_bytes,
+                    headers={"X-Plex-Token": tok, "Content-Type": ctype, "Accept": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(preq, timeout=15) as presp:
+                    presp.read()
+                return True
+    except Exception as exc:
+        print(f"[PLEX POSTER WARN] {dest_dir}: {exc}", file=sys.stderr)
+    return False
+
+
+def _async_push_plex_poster_after_scan(dest_dir: Path, cover_bytes: bytes) -> None:
+    def _worker() -> None:
+        for delay in (4.0, 7.0, 12.0):
+            time.sleep(delay)
+            if push_plex_poster_for_folder(dest_dir, cover_bytes):
+                return
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -> str:
     if not host_storage.exists():
         raise RuntimeError(f"SABnzbd completed path not found on host: {host_storage}")
@@ -2347,29 +2853,44 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
             except Exception:
                 pass
 
-    # Ensure cover.jpg exists for Plex
+    # Preserve original audiobook/archive cover as audiobook_cover.jpg
     cover_target = dest_dir / "cover.jpg"
-    if not cover_target.exists():
-        existing_imgs = _find_files_by_ext(dest_dir, IMAGE_EXTS)
-        if existing_imgs:
-            best_img = max(existing_imgs, key=lambda p: p.stat().st_size)
-            try:
-                shutil.copy2(str(best_img), str(cover_target))
-            except Exception:
-                pass
-        elif job.get("rawCover"):
-            try:
-                creq = urllib.request.Request(
-                    str(job["rawCover"]),
-                    headers={"User-Agent": "Mozilla/5.0"},
-                )
-                with urllib.request.urlopen(creq, timeout=12) as cresp:
-                    ctype = (cresp.headers.get("Content-Type") or "").lower()
-                    cdata = cresp.read(8 * 1024 * 1024)
-                if ctype.startswith("image/") and len(cdata) > 512:
-                    cover_target.write_bytes(cdata)
-            except Exception:
-                pass
+    abook_cover_target = dest_dir / "audiobook_cover.jpg"
+    existing_imgs = [
+        p for p in _find_files_by_ext(dest_dir, IMAGE_EXTS) if p.name != "audiobook_cover.jpg"
+    ]
+    if existing_imgs and not abook_cover_target.exists():
+        best_img = max(existing_imgs, key=lambda p: p.stat().st_size)
+        try:
+            shutil.copy2(str(best_img), str(abook_cover_target))
+        except Exception:
+            pass
+    elif job.get("rawCover") and not abook_cover_target.exists():
+        try:
+            creq = urllib.request.Request(str(job["rawCover"]), headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(creq, timeout=12) as cresp:
+                ctype = (cresp.headers.get("Content-Type") or "").lower()
+                cdata = cresp.read(8 * 1024 * 1024)
+            if ctype.startswith("image/") and len(cdata) > 512:
+                abook_cover_target.write_bytes(cdata)
+        except Exception:
+            pass
+
+    # Prefer First-Edition print dust jacket for cover.jpg & Plex poster; fall back to audiobook cover
+    first_ed_bytes, _ = FIRST_ED_COVERS.fetch_cover_bytes(
+        str(job.get("author") or author_dir_name),
+        str(job.get("title") or book_dir_name),
+        series=str(job.get("series") or ""),
+    )
+    active_poster_bytes = b""
+    if first_ed_bytes:
+        cover_target.write_bytes(first_ed_bytes)
+        active_poster_bytes = first_ed_bytes
+    elif not cover_target.exists() and abook_cover_target.exists():
+        shutil.copy2(str(abook_cover_target), str(cover_target))
+        active_poster_bytes = abook_cover_target.read_bytes()
+    elif cover_target.exists():
+        active_poster_bytes = cover_target.read_bytes()
 
     # Ensure readable permissions for Plex container
     try:
@@ -2391,6 +2912,8 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
 
     LIBRARY_INDEX.refresh(force=True)
     trigger_plex_audiobook_scan(dest_dir)
+    if active_poster_bytes:
+        _async_push_plex_poster_after_scan(dest_dir, active_poster_bytes)
     return f"{author_dir_name}/{book_dir_name} ({moved_count} track{'s' if moved_count != 1 else ''})"
 
 
@@ -2719,7 +3242,7 @@ def _is_public_hostname(hostname: str) -> bool:
 # ---------------------------------------------------------------------------
 
 class BooksAPIHandler(BaseHTTPRequestHandler):
-    server_version = "PlexAudiobookBridge/1.1"
+    server_version = "PlexAudiobookBridge/1.2"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
@@ -2836,7 +3359,7 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/discover":
                 data = ABOOK.discover()
-                data["jobs"] = JOBS.list_public()
+                data["jobs"] = enrich_books_with_first_edition(JOBS.list_public())
                 self._send_json(200, data)
             elif path == "/api/search":
                 q = (qs.get("q") or [""])[0]
@@ -2858,12 +3381,13 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
                 did = path.split("/api/book/", 1)[1].strip("/")
                 detail = ABOOK.get_discussion_detail(did)
                 detail.pop("contentHtml", None)
+                enrich_books_with_first_edition([detail], blocking=True)
                 self._send_json(200, {"book": detail})
             elif path == "/api/jobs":
                 self._send_json(
                     200,
                     {
-                        "jobs": JOBS.list_public(),
+                        "jobs": enrich_books_with_first_edition(JOBS.list_public()),
                         "library": LIBRARY_INDEX.stats(),
                     },
                 )
@@ -2872,7 +3396,7 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
                     200,
                     {
                         "stats": LIBRARY_INDEX.stats(),
-                        "books": LIBRARY_INDEX.list_books(),
+                        "books": enrich_books_with_first_edition(LIBRARY_INDEX.list_books()),
                     },
                 )
             else:
@@ -2923,6 +3447,34 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
 
             user = self._require_user()
             if not user:
+                return
+
+            if path == "/api/covers/resolve":
+                body = self._read_json_body()
+                req_items = body.get("items")
+                if not isinstance(req_items, list):
+                    self._send_json(400, {"error": "Provide items array."})
+                    return
+
+                def _resolve_one(entry: dict[str, Any]) -> tuple[str, dict[str, str]]:
+                    cid = str(entry.get("key") or entry.get("id") or "")
+                    res = FIRST_ED_COVERS.resolve(
+                        str(entry.get("author") or ""),
+                        str(entry.get("title") or ""),
+                        series=str(entry.get("series") or ""),
+                    )
+                    return cid, {
+                        "url": proxy_cover_url(res["url"]) if res["url"] else "",
+                        "source": res["source"] if res["url"] else "",
+                    }
+
+                valid_entries = [x for x in req_items[:32] if isinstance(x, dict)]
+                out_map: dict[str, dict[str, str]] = {}
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    for cid, rinfo in pool.map(_resolve_one, valid_entries):
+                        if cid:
+                            out_map[cid] = rinfo
+                self._send_json(200, {"covers": out_map})
                 return
 
             if path == "/api/download":

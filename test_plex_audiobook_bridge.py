@@ -142,6 +142,33 @@ class TestPlexAudiobookBridge(unittest.TestCase):
             finally:
                 bridge.LIBRARY_INDEX = orig
 
+    def test_first_edition_title_and_author_helpers(self) -> None:
+        self.assertEqual(
+            bridge.clean_book_lookup_title("The State of the Art (2014 version) {Peter Kenny}"),
+            "The State of the Art",
+        )
+        self.assertTrue(
+            bridge._titles_equivalent(
+                "Chimaera (Well of Echoes)",
+                "Chimaera",
+            )
+        )
+        self.assertTrue(
+            bridge._titles_equivalent(
+                "The Way Between the Worlds",
+                "The Way Between Worlds",
+            )
+        )
+        self.assertTrue(
+            bridge._titles_equivalent(
+                "The Dying Citizen",
+                "The Dying Citizen: How Progressive Elites, Tribalism, and Globalization Are Destroying the Idea of America",
+            )
+        )
+        self.assertFalse(bridge._titles_equivalent("Consider Phlebas", "The Player of Games"))
+        self.assertIn("banks", bridge._author_surname_tokens("Iain M. Banks"))
+        self.assertEqual(bridge._author_surname_tokens("Cixin Liu"), ["liu", "cixin"])
+
 
 if __name__ == "__main__":
     unittest.main()

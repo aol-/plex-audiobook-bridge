@@ -367,7 +367,13 @@
       position: absolute; top: 5px; left: 5px;
       background: rgba(4, 8, 18, 0.88); border: 1px solid rgba(255, 183, 0, 0.55);
       color: var(--amber); font-size: 0.65rem; font-weight: 800;
-      padding: 1px 6px; border-radius: 4px;
+      padding: 1px 6px; border-radius: 4px; z-index: 2;
+    }
+    .first-ed-badge {
+      position: absolute; bottom: 4px; right: 4px;
+      background: rgba(6, 12, 24, 0.88); border: 1px solid rgba(0, 255, 102, 0.50);
+      color: var(--green); font-size: 0.56rem; font-weight: 800; letter-spacing: 0.05em;
+      padding: 1px 5px; border-radius: 3px; z-index: 2;
     }
     .cover-fallback {
       padding: 8px; text-align: center; font-size: 0.64rem; color: var(--muted);
@@ -398,10 +404,14 @@
     }
     .vault-item {
       border: 1px solid var(--border); border-radius: 7px; background: var(--panel-soft);
-      padding: 11px 14px; display: flex; flex-direction: column; gap: 5px;
+      padding: 10px 12px; display: grid; grid-template-columns: 48px 1fr; gap: 11px; align-items: center;
+    }
+    .vault-thumb {
+      width: 48px; height: 70px; border-radius: 4px; object-fit: cover;
+      border: 1px solid var(--border); background: #0a1324;
     }
     .vault-book { font-family: var(--font-sans); font-size: 0.86rem; font-weight: 600; color: #fff; }
-    .vault-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .vault-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 
     /* Detail Modal */
     .modal-backdrop {
@@ -445,6 +455,7 @@
         <span>PLEX AUDIOBOOK BRIDGE</span>
       </div>
       <div class="hud-right">
+        <button id="cover-mode-btn" type="button" class="btn btn-amber btn-sm" style="display:none;" onclick="toggleCoverMode()" title="Switch between First-Edition print dust jackets and original Audiobook release covers">COVERS: 1ST EDITION</button>
         <span id="vault-count-pill" class="pill ok" style="display:none;">PLEX VAULT: --</span>
         <a href="https://app.plex.tv/desktop" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">OPEN PLEX &nearr;</a>
         <div id="user-badge" style="display:none;"></div>
@@ -547,6 +558,8 @@
       vaultBooks: [],
       vaultLoaded: false,
       library: { authors: 0, books: 0 },
+      coverMode: (typeof localStorage !== 'undefined' && localStorage.getItem('plex_bridge_cover_mode') === 'audiobook') ? 'audiobook' : 'first',
+      pendingCoverKeys: new Set(),
       downloadingIds: new Set(),
       pollTimer: null,
     };
@@ -609,6 +622,7 @@
       document.getElementById('user-badge').style.display = 'none';
       document.getElementById('logout-btn').style.display = 'none';
       document.getElementById('vault-count-pill').style.display = 'none';
+      document.getElementById('cover-mode-btn').style.display = 'none';
       if (msg) {
         const el = document.getElementById('auth-msg');
         el.textContent = msg;
@@ -632,6 +646,7 @@
       document.getElementById('auth-view').style.display = 'none';
       document.getElementById('app-view').style.display = 'block';
       document.getElementById('logout-btn').style.display = 'inline-flex';
+      syncCoverModeBtn();
 
       const badge = document.getElementById('user-badge');
       const avatar = user.thumb ? `<img src="${esc(user.thumb)}" alt="">` : '';
@@ -905,6 +920,81 @@
       return `<button type="button" class="series-chip" data-action="open-series" data-series="${esc(series)}" data-author="${esc(author)}" data-seed="${esc(seedId)}" title="View full ${esc(series)} series">&#128218; ${esc(label)}</button>`;
     }
 
+    function syncCoverModeBtn() {
+      const btn = document.getElementById('cover-mode-btn');
+      if (!btn) return;
+      btn.style.display = 'inline-flex';
+      const isFirst = state.coverMode === 'first';
+      btn.textContent = isFirst ? 'COVERS: 1ST EDITION' : 'COVERS: AUDIOBOOK';
+      btn.className = isFirst ? 'btn btn-amber btn-sm' : 'btn btn-ghost btn-sm';
+    }
+
+    function toggleCoverMode() {
+      state.coverMode = state.coverMode === 'first' ? 'audiobook' : 'first';
+      try { localStorage.setItem('plex_bridge_cover_mode', state.coverMode); } catch (e) {}
+      syncCoverModeBtn();
+      renderJobs();
+      renderCurrentTab();
+    }
+
+    function chooseDisplayCover(item) {
+      const fe = item?.firstEditionCover || '';
+      const ab = item?.audiobookCover || item?.cover || '';
+      if (state.coverMode === 'first' && fe) {
+        return { url: fe, isFirstEd: true, source: item?.firstEditionSource || '1st Edition' };
+      }
+      if (state.coverMode === 'audiobook' && ab) {
+        return { url: ab, isFirstEd: false, source: 'Audiobook Cover' };
+      }
+      return { url: fe || ab || '', isFirstEd: Boolean(fe && state.coverMode === 'first'), source: item?.firstEditionSource || '' };
+    }
+
+    async function resolvePendingCovers(list) {
+      if (!Array.isArray(list) || list.length === 0) return;
+      const batch = [];
+      for (const item of list) {
+        if (!item || !item.firstEditionPending || !item.title || item.isCollection) continue;
+        const key = `${item.author || ''}::${item.title || ''}`;
+        if (state.pendingCoverKeys.has(key)) continue;
+        state.pendingCoverKeys.add(key);
+        batch.push({ key, author: item.author || '', title: item.title || '', series: item.series || '' });
+        if (batch.length >= 28) break;
+      }
+      if (batch.length === 0) return;
+      try {
+        const res = await api('/api/covers/resolve', {
+          method: 'POST',
+          body: JSON.stringify({ items: batch }),
+        });
+        const cmap = res.covers || {};
+        let updated = false;
+        const applyTo = (arr) => {
+          for (const it of (arr || [])) {
+            const k = `${it.author || ''}::${it.title || ''}`;
+            if (k in cmap) {
+              it.firstEditionPending = false;
+              if (cmap[k].url) {
+                it.firstEditionCover = cmap[k].url;
+                it.firstEditionSource = cmap[k].source || '1st Edition';
+                updated = true;
+              }
+            }
+          }
+        };
+        applyTo(state.top);
+        applyTo(state.recent);
+        applyTo(state.searchResults);
+        applyTo(state.vaultBooks);
+        applyTo(state.jobs);
+        if (state.seriesView) applyTo(state.seriesView.books);
+        if (state.authorView) applyTo(state.authorView.books);
+        if (updated && state.coverMode === 'first') {
+          renderJobs();
+          renderCurrentTab();
+        }
+      } catch (e) {}
+    }
+
     function renderBookCard(rawBook, showSeriesRibbon = false) {
       const slotPrimaryId = rawBook.id;
       const b = getEffectiveEdition(rawBook);
@@ -921,9 +1011,13 @@
       const ribbonHtml = (showSeriesRibbon && b.seriesNum)
         ? `<span class="series-num-ribbon">#${esc(b.seriesNum)}</span>`
         : '';
+      const cov = chooseDisplayCover(b);
+      const feBadgeHtml = cov.isFirstEd
+        ? `<span class="first-ed-badge" title="${esc(cov.source)}">1ST ED</span>`
+        : '';
 
-      const coverHtml = b.cover
-        ? `${ribbonHtml}<img src="${esc(b.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`
+      const coverHtml = cov.url
+        ? `${ribbonHtml}${feBadgeHtml}<img src="${esc(cov.url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`
         : `${ribbonHtml}<div class="cover-fallback">${esc(b.title || 'AUDIOBOOK')}</div>`;
 
       // Check if primary or any alternate edition has an active/completed job
@@ -1169,16 +1263,26 @@
           )
         : state.vaultBooks;
       const itemsHtml = filtered.length
-        ? `<div class="vault-grid">${filtered.map(x => `
-            <div class="vault-item">
-              <div class="vault-book">${esc(x.title || x.folder)}${x.year ? ` <span style="color:var(--muted);font-weight:400;font-size:0.76rem;">(${esc(x.year)})</span>` : ''}</div>
-              <div class="vault-meta">
-                ${renderAuthorButton(x.author)}
-                ${renderSeriesButton(x.series, x.seriesNum, x.author)}
+        ? `<div class="vault-grid">${filtered.map(x => {
+            const cov = chooseDisplayCover(x);
+            const thumbHtml = cov.url
+              ? `<img class="vault-thumb" src="${esc(cov.url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
+              : `<div class="vault-thumb"></div>`;
+            return `
+              <div class="vault-item">
+                ${thumbHtml}
+                <div>
+                  <div class="vault-book">${esc(x.title || x.folder)}${x.year ? ` <span style="color:var(--muted);font-weight:400;font-size:0.76rem;">(${esc(x.year)})</span>` : ''}</div>
+                  <div class="vault-meta">
+                    ${renderAuthorButton(x.author)}
+                    ${renderSeriesButton(x.series, x.seriesNum, x.author)}
+                  </div>
+                </div>
               </div>
-            </div>
-          `).join('')}</div>`
+            `;
+          }).join('')}</div>`
         : `<div class="empty-state">No audiobooks in Plex match "${esc(filterText)}".</div>`;
+      resolvePendingCovers(filtered);
 
       const box = document.getElementById('catalogue-container');
       const existingInput = document.getElementById('vault-filter-input');
@@ -1203,10 +1307,12 @@
       }
       if (state.tab === 'series') {
         renderSeriesTab();
+        if (state.seriesView?.books) resolvePendingCovers(state.seriesView.books);
         return;
       }
       if (state.tab === 'author') {
         renderAuthorTab();
+        if (state.authorView?.books) resolvePendingCovers(state.authorView.books);
         return;
       }
 
@@ -1225,6 +1331,7 @@
       }
 
       box.innerHTML = `<div class="book-grid">${list.map(b => renderBookCard(b, false)).join('')}</div>`;
+      resolvePendingCovers(list);
     }
 
     function renderJobs() {
@@ -1240,8 +1347,9 @@
         const isErr = j.state === 'failed';
         const stageCls = isDone ? 'job-stage done' : isErr ? 'job-stage err' : 'job-stage';
         const stageTxt = isErr ? `${j.stageLabel}: ${j.error}` : j.stageLabel;
-        const thumb = j.cover
-          ? `<img class="job-thumb" src="${esc(j.cover)}" alt="" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
+        const jcov = chooseDisplayCover(j);
+        const thumb = jcov.url
+          ? `<img class="job-thumb" src="${esc(jcov.url)}" alt="" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
           : `<div class="job-thumb"></div>`;
         const metaBits = [];
         if (j.nzbSource) metaBits.push(`<span class="pill">${esc(j.nzbSource)}</span>`);
@@ -1345,10 +1453,24 @@
         if (b.chapters) htmlRows.push(['Chapters', esc(b.chapters)]);
         if (b.board) htmlRows.push(['Genre / Board', esc(b.board)]);
         if (b.thanks) htmlRows.push(['Community Thanks', `${esc(b.thanks.toLocaleString())} &#9733;`]);
+        if (b.firstEditionSource) htmlRows.push(['1st-Ed Artwork', `<span style="color:var(--green)">${esc(b.firstEditionSource)}</span>`]);
+
+        const cov = chooseDisplayCover(b);
+        const hasBothCovers = Boolean(b.firstEditionCover && b.audiobookCover && b.firstEditionCover !== b.audiobookCover);
+        const modalCoverSwitch = hasBothCovers
+          ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:7px;">
+               <button type="button" class="btn btn-ghost btn-sm" style="font-size:0.64rem;padding:4px 6px;" onclick="const img=document.getElementById('modal-cover-img');const isFe=img.dataset.showing==='fe';img.src=isFe?img.dataset.ab:img.dataset.fe;img.dataset.showing=isFe?'ab':'fe';this.textContent=isFe?'SHOW 1ST EDITION':'SHOW AUDIOBOOK';">
+                 ${cov.isFirstEd ? 'SHOW AUDIOBOOK' : 'SHOW 1ST EDITION'}
+               </button>
+             </div>`
+          : '';
 
         body.innerHTML = `
           <div class="modal-top">
-            ${b.cover ? `<img class="modal-cover" src="${esc(b.cover)}" alt="" referrerpolicy="no-referrer">` : `<div class="modal-cover"></div>`}
+            <div>
+              ${cov.url ? `<img id="modal-cover-img" class="modal-cover" src="${esc(cov.url)}" data-fe="${esc(b.firstEditionCover || '')}" data-ab="${esc(b.audiobookCover || '')}" data-showing="${cov.isFirstEd ? 'fe' : 'ab'}" alt="" referrerpolicy="no-referrer">` : `<div class="modal-cover"></div>`}
+              ${modalCoverSwitch}
+            </div>
             <div>
               <h2 style="font-family:var(--font-sans);font-size:1.2rem;color:#fff;margin-bottom:6px;">${esc(b.title || b.rawTitle)}</h2>
               <div style="font-size:0.75rem;color:var(--muted);margin-bottom:12px;">${esc(b.rawTitle)}</div>

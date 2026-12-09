@@ -887,7 +887,16 @@
 
     function renderAuthorButton(author, seedId = '') {
       if (!author) return '';
-      return `<button type="button" class="author-link" data-action="open-author" data-author="${esc(author)}" data-seed="${esc(seedId)}" title="View all works by ${esc(author)}">${esc(author)}</button>`;
+      const parts = String(author)
+        .split(/\s*(?:,|&|\band\b|\bwith\b)\s*/i)
+        .map(s => s.trim())
+        .filter(Boolean);
+      if (parts.length <= 1) {
+        return `<button type="button" class="author-link" data-action="open-author" data-author="${esc(author)}" data-seed="${esc(seedId)}" title="View all works by ${esc(author)}">${esc(author)}</button>`;
+      }
+      return parts
+        .map(p => `<button type="button" class="author-link" data-action="open-author" data-author="${esc(p)}" data-seed="${esc(seedId)}" title="View all works by ${esc(p)}">${esc(p)}</button>`)
+        .join('<span style="color:var(--muted)">, </span>');
     }
 
     function renderSeriesButton(series, seriesNum = '', author = '', seedId = '') {

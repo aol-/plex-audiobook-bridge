@@ -700,6 +700,7 @@ def author_matches(candidate_author: str, target_author: str) -> bool:
     tk = normalize_author_key(target_author)
     if not tk or not candidate_author:
         return False
+    tk_compact = tk.replace(" ", "")
     # Reject malformed chat-thread pseudo-authors (> 7 tokens without comma/& separators)
     raw = str(candidate_author).strip()
     segments = re.split(r"\s*(?:,|&|/|\band\b|\bwith\b)\s*", raw, flags=re.I)
@@ -707,10 +708,10 @@ def author_matches(candidate_author: str, target_author: str) -> bool:
         sk = normalize_author_key(seg)
         if not sk or len(sk.split()) > 6:
             continue
-        if sk == tk:
+        if sk == tk or sk.replace(" ", "") == tk_compact:
             return True
     ck = normalize_author_key(raw)
-    return len(ck.split()) <= 6 and ck == tk
+    return len(ck.split()) <= 6 and (ck == tk or ck.replace(" ", "") == tk_compact)
 
 
 def normalize_series_key(name: str) -> str:

@@ -100,6 +100,11 @@ ABOOK_INITIAL_SESSION = (os.environ.get("FORUM_SESSION_COOKIE") or os.environ.ge
 SABNZBD_URL = os.environ.get("SABNZBD_URL", "http://127.0.0.1:8080").rstrip("/")
 SABNZBD_INI_PATH = Path(os.environ.get("SABNZBD_INI_PATH", "/config/sabnzbd.ini"))
 SABNZBD_CATEGORY = os.environ.get("SABNZBD_CATEGORY", "audio").strip() or "audio"
+SABNZBD_PRIORITY = os.environ.get("SABNZBD_PRIORITY", "1").strip() or "1"
+
+PROWLARR_URL = os.environ.get("PROWLARR_URL", "http://127.0.0.1:9696").rstrip("/")
+PROWLARR_API_KEY = os.environ.get("PROWLARR_API_KEY", "").strip()
+PROWLARR_CONFIG_PATH = Path(os.environ.get("PROWLARR_CONFIG_PATH", "/config/prowlarr/config.xml"))
 
 PLEX_URL = os.environ.get("PLEX_URL", "http://127.0.0.1:32400").rstrip("/")
 PLEX_PREFS_PATH = Path(
@@ -124,6 +129,7 @@ NNTP_GROUPS = [
     "alt.binaries.mp3.audiobooks",
     "alt.binaries.audiobooks",
     "alt.binaries.sounds.mp3.audiobooks",
+    "alt.binaries.sound.audiobooks",
 ]
 
 AUDIO_EXTS = {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}
@@ -293,6 +299,22 @@ def get_plex_server_config() -> dict[str, str]:
         "machine_id": machine_id,
         "owner_username": owner_username,
     }
+
+
+def get_prowlarr_config() -> dict[str, str]:
+    url = PROWLARR_URL
+    api_key = PROWLARR_API_KEY
+    if not api_key and PROWLARR_CONFIG_PATH.exists():
+        try:
+            root = ET.fromstring(PROWLARR_CONFIG_PATH.read_text(encoding="utf-8", errors="ignore"))
+            api_key = (root.findtext("ApiKey") or "").strip()
+            port = (root.findtext("Port") or "").strip()
+            url_base = (root.findtext("UrlBase") or "").strip("/")
+            if port and not os.environ.get("PROWLARR_URL"):
+                url = f"http://127.0.0.1:{port}" + (f"/{url_base}" if url_base else "")
+        except Exception as exc:
+            print(f"[CFG WARN] Failed reading Prowlarr config.xml: {exc}", file=sys.stderr)
+    return {"url": url.rstrip("/"), "api_key": api_key}
 
 
 # ---------------------------------------------------------------------------
@@ -549,7 +571,14 @@ class LibraryIndex:
 
     @classmethod
     def parse_folder(cls, folder_name: str) -> dict[str, str]:
-        ms = cls._FOLDER_SERIES_RE.match(folder_name.strip())
+        cleaned_folder = re.sub(
+            r"\s*[\(\[\{]\s*(?:read|narrated|performed)\s+by\s+[^\)\]\}{]{2,64}\s*[\)\]\}]\s*",
+            " ",
+            folder_name.strip(),
+            flags=re.I,
+        )
+        cleaned_folder = re.sub(r"\s+", " ", cleaned_folder).strip()
+        ms = cls._FOLDER_SERIES_RE.match(cleaned_folder)
         if ms:
             raw_num = ms.group(2)
             num_clean = str(int(raw_num)) if raw_num.isdigit() else raw_num
@@ -559,7 +588,7 @@ class LibraryIndex:
                 "title": ms.group(3).strip(),
                 "year": (ms.group(4) or "").strip(),
             }
-        my = cls._FOLDER_YEAR_RE.match(folder_name.strip())
+        my = cls._FOLDER_YEAR_RE.match(cleaned_folder)
         if my:
             return {
                 "series": "",
@@ -567,7 +596,7 @@ class LibraryIndex:
                 "title": my.group(1).strip(),
                 "year": my.group(2).strip(),
             }
-        return {"series": "", "seriesNum": "", "title": folder_name.strip(), "year": ""}
+        return {"series": "", "seriesNum": "", "title": cleaned_folder, "year": ""}
 
     def refresh(self, force: bool = False) -> None:
         with self._lock:
@@ -577,7 +606,13 @@ class LibraryIndex:
             norm_titles: set[str] = set()
             norm_series_slots: set[str] = set()
             author_map: dict[str, str] = {}
-            if self.root.exists():
+            try:
+                root_exists = self.root.exists()
+            except OSError as exc:
+                print(f"[LIB WARN] Mount unavailable ({self.root}): {exc}", file=sys.stderr)
+                self._ts = time.time() - 35.0
+                return
+            if root_exists:
                 try:
                     for author_dir in sorted(self.root.iterdir()):
                         if not author_dir.is_dir() or author_dir.name.startswith("."):
@@ -614,6 +649,9 @@ class LibraryIndex:
                                     norm_series_slots.add(f"{na}::{sk}::{pf['seriesNum']}")
                 except Exception as exc:
                     print(f"[LIB WARN] Scan failed: {exc}", file=sys.stderr)
+                    if self._books:
+                        self._ts = time.time() - 35.0
+                        return
             self._books = books
             self._norm_titles = norm_titles
             self._norm_series_slots = norm_series_slots
@@ -684,6 +722,10 @@ _COLLECTION_TITLE_RE = re.compile(
 )
 _TRAILING_BRACKET_NARRATOR_RE = re.compile(
     r"(\(\d{4}(?:/\d{4})?\))\s*\[([^\[\]\d][^\[\]]{2,48})\]\s*$"
+)
+_INLINE_READ_BY_RE = re.compile(
+    r"\s*[\(\[\{]\s*(?:read|narrated|performed)\s+by\s+([^\)\]\}{]{2,64})\s*[\)\]\}]\s*",
+    re.I,
 )
 _TRAILING_SERIES_IN_TITLE_RE = re.compile(
     r"^(.+?)\s+-\s+([A-Za-z][A-Za-z0-9 '\-&]{1,42}?)\s+(?:Book\s+|Vol\.?\s*|#)?(\d+(?:\.\d+)?)\s*$",
@@ -762,6 +804,13 @@ def parse_abook_subject(raw_title: str) -> dict[str, Any]:
     if bm:
         brace_narrator = bm.group(1).strip()
         s = s[:bm.start()].rstrip(" -–—\t")
+
+    rbm = _INLINE_READ_BY_RE.search(s)
+    if rbm:
+        if not brace_narrator:
+            brace_narrator = rbm.group(1).strip()
+        s = (s[:rbm.start()] + " " + s[rbm.end():]).strip()
+        s = re.sub(r"\s+", " ", s)
 
     # Handle "... (2000) [Peter Kenny]" trailing narrator brackets
     bnm = _TRAILING_BRACKET_NARRATOR_RE.search(s)
@@ -2221,18 +2270,99 @@ def inject_nzb_password(nzb_bytes: bytes, password: str) -> bytes:
         return nzb_bytes
 
 
+_SITE_PREFIX_TOKEN_RE = re.compile(
+    r"^(?:pw[:\s]+)?(?:www\.)?[a-z0-9\-]+\.(?:ws|link|to|club|org|net|com|info)\s*[-~:|/]+\s*(.+)$",
+    re.I,
+)
+_NZB_SUBJECT_PW_RE = re.compile(
+    r"\bPW[:\s]+[\"']?([A-Za-z0-9._\-]{4,40})[\"']?(?=\s+[~:\-\[\"'()]|\s|$)",
+    re.I,
+)
+
+
+def _is_unique_usenet_token(tok: str) -> bool:
+    t = tok.strip()
+    if len(t) < 7 or " " in t:
+        return False
+    if re.search(r"\d", t):
+        return True
+    if re.search(r"[-_]", t) and len(t) >= 8:
+        return True
+    if re.search(r"[a-z]", t) and re.search(r"[A-Z]", t) and len(t) >= 8:
+        return True
+    return len(t) >= 14
+
+
 def _candidate_queries(raw_search: str) -> list[str]:
-    queries = [raw_search.strip()]
-    # Legacy SPOT posts sometimes wrap the search phrase in quotes or prefix `(NMR 64 kbps)`
-    cleaned = re.sub(r"^\([^)]+\)\s*", "", raw_search.strip()).strip(" ,\"'")
-    if cleaned and cleaned not in queries:
-        queries.append(cleaned)
-    quoted = re.findall(r'"([^"]{6,})"', raw_search)
-    for q in quoted:
-        qs = q.strip(" ,")
-        if qs and qs not in queries:
-            queries.append(qs)
-    return [q for q in queries if q]
+    queries: list[str] = []
+
+    def _push(val: str) -> None:
+        v = val.strip()
+        if v and v not in queries:
+            queries.append(v)
+
+    raw_clean = raw_search.strip()
+    cleaned = re.sub(r"^\([^)]+\)\s*", "", raw_clean).strip(" ,\"'")
+
+    m_pref = _SITE_PREFIX_TOKEN_RE.match(cleaned)
+    if m_pref:
+        tail = m_pref.group(1).strip(" ,\"'[]()")
+        if _is_unique_usenet_token(tail):
+            _push(tail)
+
+    for sep in ("~", " - "):
+        if sep in cleaned:
+            rhs = cleaned.rsplit(sep, 1)[-1].strip(" ,\"'[]()")
+            if _is_unique_usenet_token(rhs):
+                _push(rhs)
+
+    for q in re.findall(r'"([^"]{6,})"', raw_clean):
+        _push(q.strip(" ,"))
+
+    if "~" in cleaned:
+        no_tilde = re.sub(r"\s*~\s*", " ", cleaned).strip()
+        _push(no_tilde)
+
+    _push(cleaned)
+    _push(raw_clean)
+    return queries
+
+
+def _nntp_token_sets(raw_search: str) -> list[list[str]]:
+    cleaned = re.sub(r"^\([^)]+\)\s*", "", raw_search.strip()).lower()
+    toks = [t for t in re.split(r'[\s~"\'`\[\]()]+', cleaned) if len(t) >= 2]
+    out: list[list[str]] = []
+    if len(toks) >= 2 and sum(len(t) for t in toks) >= 10:
+        out.append(toks)
+    return out
+
+
+def _nntp_subject_matches(subj_low: str, needles: list[str], token_sets: list[list[str]]) -> bool:
+    if any(nd in subj_low for nd in needles):
+        return True
+    for tset in token_sets:
+        if all(tok in subj_low for tok in tset):
+            return True
+    return False
+
+
+def infer_nzb_subject_password(nzb_bytes: bytes) -> str:
+    """Infer legacy archive password embedded in Usenet subjects (e.g. `PW forum.ws ~ "Token.rar"`)."""
+    if not nzb_bytes:
+        return ""
+    try:
+        root = ET.fromstring(nzb_bytes)
+        for el in root.iter():
+            if el.tag.lower().endswith("file"):
+                subj = el.attrib.get("subject") or ""
+                m = _NZB_SUBJECT_PW_RE.search(subj)
+                if m:
+                    cand = m.group(1).strip(" .\"'")
+                    if cand and cand.lower() not in ("none", "no", "yenc", "par2", "rar", "mp3", "m4b"):
+                        return cand
+    except Exception:
+        pass
+    return ""
 
 
 def _resolve_via_nzbindex(search_string: str) -> tuple[bytes | None, str]:
@@ -2379,14 +2509,17 @@ def _bsearch_article_by_ts(client: MiniNNTP, first: int, last: int, target_ts: f
     while lo < hi and steps < 32:
         mid = (lo + hi) // 2
         steps += 1
-        rows = client.xover(max(first, mid - 20), min(last, mid + 20))
         ts = None
-        for r in rows:
-            ts = _parse_nntp_ts(r[3])
+        for radius in (20, 250, 2500, 15000):
+            rows = client.xover(max(first, mid - radius), min(last, mid + radius))
+            for r in rows:
+                ts = _parse_nntp_ts(r[3])
+                if ts is not None:
+                    break
             if ts is not None:
                 break
         if ts is None:
-            lo = min(hi, mid + 25)
+            lo = min(hi, mid + 15001)
             continue
         if ts < target_ts:
             lo = mid + 1
@@ -2488,6 +2621,7 @@ def _resolve_via_direct_nntp(
         base_ts = time.time()
 
     needles = [q.lower() for q in _candidate_queries(search_string)]
+    token_sets = _nntp_token_sets(search_string)
 
     for grp in NNTP_GROUPS:
         ctrl: MiniNNTP | None = None
@@ -2498,17 +2632,15 @@ def _resolve_via_direct_nntp(
             ctrl.close()
             ctrl = None
 
-            # Pass 1: tight +/- 30,000 article window around post timestamp (6 parallel sockets, ~3.5s)
-            # Pass 2 (primary group only): wider outer wings up to +/- 120,000 articles
             windows: list[list[tuple[int, int]]] = [
-                [(max(first, center - 30000), min(last, center + 30000))]
+                [(max(first, center - 35000), min(last, center + 35000))]
             ]
-            if grp == "alt.binaries.mp3.abooks":
+            if grp in ("alt.binaries.mp3.abooks", "alt.binaries.mp3.audiobooks"):
                 wings: list[tuple[int, int]] = []
-                if center - 30001 >= first:
-                    wings.append((max(first, center - 120000), center - 30001))
-                if center + 30001 <= last:
-                    wings.append((center + 30001, min(last, center + 120000)))
+                if center - 35001 >= first:
+                    wings.append((max(first, center - 360000), center - 35001))
+                if center + 35001 <= last:
+                    wings.append((center + 35001, min(last, center + 120000)))
                 if wings:
                     windows.append(wings)
 
@@ -2531,11 +2663,10 @@ def _resolve_via_direct_nntp(
                     try:
                         w.group(grp)
                         out: list[list[str]] = []
-                        # Stream in 10k XOVER sub-batches on the same persistent SSL socket
                         for sub_lo in range(rng[0], rng[1] + 1, 10000):
                             sub_hi = min(rng[1], sub_lo + 9999)
                             for r in w.xover(sub_lo, sub_hi):
-                                if any(nd in r[1].lower() for nd in needles):
+                                if _nntp_subject_matches(r[1].lower(), needles, token_sets):
                                     out.append(r)
                         return out
                     finally:
@@ -2559,27 +2690,107 @@ def _resolve_via_direct_nntp(
     return None, ""
 
 
+def _resolve_via_prowlarr(
+    search_string: str,
+    author: str = "",
+    title: str = "",
+) -> tuple[bytes | None, str]:
+    """Tier 4: Search local Prowlarr Newznab indexers by Usenet token, then by Audiobook metadata (cat 3030)."""
+    pcfg = get_prowlarr_config()
+    purl = pcfg["url"]
+    pkey = pcfg["api_key"]
+    if not purl or not pkey:
+        return None, ""
+
+    def _query_prowlarr(q: str, cats: list[int] | None = None) -> list[dict[str, Any]]:
+        params: list[tuple[str, str]] = [("query", q), ("type", "search")]
+        for c in cats or []:
+            params.append(("categories", str(c)))
+        req = urllib.request.Request(
+            f"{purl}/api/v1/search?" + urllib.parse.urlencode(params),
+            headers={"X-Api-Key": pkey, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=18) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        return data if isinstance(data, list) else []
+
+    def _download_prowlarr_hit(hit: dict[str, Any], label_suffix: str = "") -> tuple[bytes | None, str]:
+        dl = str(hit.get("downloadUrl") or "").strip()
+        if not dl:
+            return None, ""
+        req = urllib.request.Request(dl, headers={"X-Api-Key": pkey, "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            nzb_bytes = resp.read()
+        if _is_valid_nzb_bytes(nzb_bytes):
+            idx_name = str(hit.get("indexer") or "Newznab")
+            return nzb_bytes, f"Prowlarr/{idx_name}{label_suffix}"
+        return None, ""
+
+    for q in _candidate_queries(search_string)[:3]:
+        if len(q) < 7:
+            continue
+        for hit in _query_prowlarr(q):
+            if str(hit.get("protocol") or "").lower() != "usenet":
+                continue
+            if int(hit.get("size") or 0) < 5 * 1024 * 1024:
+                continue
+            nzb, src = _download_prowlarr_hit(hit)
+            if nzb:
+                return nzb, src
+
+    ctitle = clean_book_lookup_title(title)
+    surnames = _author_surname_tokens(author)
+    if ctitle and len(ctitle) >= 3 and surnames:
+        ebook_noise_re = re.compile(r"\b(?:epub|mobi|azw3?|pdf|ebook|cbr|cbz)\b", re.I)
+        t_words = [w for w in _norm_compare_title(ctitle).split() if len(w) >= 3]
+        hits = _query_prowlarr(f"{author} {ctitle}".strip(), cats=[3030])
+        usenet_hits = [
+            h
+            for h in hits
+            if str(h.get("protocol") or "").lower() == "usenet"
+            and int(h.get("size") or 0) >= 12 * 1024 * 1024
+            and not ebook_noise_re.search(str(h.get("title") or ""))
+        ]
+        usenet_hits.sort(key=lambda h: int(h.get("grabs") or 0), reverse=True)
+        for hit in usenet_hits:
+            htitle_norm = normalize_author_key(str(hit.get("title") or ""))
+            if not any(sn in htitle_norm.split() for sn in surnames):
+                continue
+            if t_words and not all(tw in htitle_norm.split() for tw in t_words):
+                continue
+            nzb, src = _download_prowlarr_hit(hit, " [Audiobook Match]")
+            if nzb:
+                return nzb, src
+
+    return None, ""
+
+
 def resolve_search_string_to_nzb(
     search_string: str,
     created_at_iso: str,
     password: str = "",
-) -> tuple[bytes, str]:
+    author: str = "",
+    title: str = "",
+) -> tuple[bytes, str, str]:
     errors: list[str] = []
-    for name, fn in [
+    tiers = [
         ("NZBIndex", lambda: _resolve_via_nzbindex(search_string)),
         ("Binsearch", lambda: _resolve_via_binsearch(search_string)),
         ("Direct NNTP", lambda: _resolve_via_direct_nntp(search_string, created_at_iso, password)),
-    ]:
+        ("Prowlarr", lambda: _resolve_via_prowlarr(search_string, author=author, title=title)),
+    ]
+    for name, fn in tiers:
         try:
             nzb_bytes, source = fn()
             if nzb_bytes and _is_valid_nzb_bytes(nzb_bytes):
-                return inject_nzb_password(nzb_bytes, password), source
+                eff_pw = password or infer_nzb_subject_password(nzb_bytes)
+                return inject_nzb_password(nzb_bytes, eff_pw), source, eff_pw
         except Exception as exc:
             errors.append(f"{name}: {exc}")
 
     err_tail = f" ({'; '.join(errors)})" if errors else ""
     raise RuntimeError(
-        f"Could not locate Usenet articles for search token '{search_string}' across NZBIndex, Binsearch, or Direct NNTP{err_tail}."
+        f"Could not locate Usenet articles for search token '{search_string}' across NZBIndex, Binsearch, Direct NNTP, or Prowlarr{err_tail}."
     )
 
 
@@ -2609,6 +2820,7 @@ def submit_nzb_to_sabnzbd(nzb_bytes: bytes, nzb_filename: str, password: str = "
     _add_field("output", "json")
     _add_field("apikey", api_key)
     _add_field("cat", SABNZBD_CATEGORY)
+    _add_field("priority", SABNZBD_PRIORITY)
     _add_field("nzbname", safe_name)
     if password:
         _add_field("password", password)
@@ -2657,25 +2869,155 @@ def map_sab_path_to_host(sab_path: str) -> Path:
     return Path(p)
 
 
-def format_target_book_folder(job: dict[str, Any]) -> tuple[str, str]:
-    author_dir = LIBRARY_INDEX.resolve_author_dir_name(job.get("author") or "Unknown Author")
-    title = sanitize_path_component(job.get("title") or job.get("rawTitle") or "Audiobook")
-    series = sanitize_path_component(job.get("series") or "") if job.get("series") else ""
-    snum = str(job.get("seriesNum") or "").strip()
+def format_series_collection_title(series_name: str) -> str:
+    base = re.sub(r"\s+series\s*$", "", str(series_name or "").strip(), flags=re.I).strip()
+    return f"{base} Series" if base else ""
+
+
+def inspect_embedded_audio_tags(audio_path: Path) -> dict[str, str]:
+    if not audio_path or not audio_path.exists() or not shutil.which("ffprobe"):
+        return {}
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(audio_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        raw_tags = (json.loads(proc.stdout or "{}").get("format") or {}).get("tags") or {}
+        low_map = {str(k).lower(): str(v).strip() for k, v in raw_tags.items() if v is not None}
+        return {
+            "series": low_map.get("series") or "",
+            "part": low_map.get("part") or low_map.get("series-part") or "",
+            "album_artist": low_map.get("album_artist") or low_map.get("albumartist") or "",
+            "artist": low_map.get("artist") or "",
+            "album": low_map.get("album") or "",
+            "sort_album": low_map.get("sort_album") or "",
+            "asin": low_map.get("audible_asin") or "",
+        }
+    except Exception:
+        return {}
+
+
+def resolve_canonical_import_metadata(
+    job: dict[str, Any],
+    sample_audio: Path | None = None,
+) -> dict[str, str]:
+    raw_author = str(job.get("author") or "").strip()
+    primary_author = re.split(r"\s*(?:,|&|\band\b|\bwith\b)\s*", raw_author, flags=re.I)[0].strip()
+    LIBRARY_INDEX.refresh(False)
+    if primary_author and primary_author.lower() in LIBRARY_INDEX._author_map:
+        author_dir = LIBRARY_INDEX.resolve_author_dir_name(primary_author)
+    elif primary_author and "," in raw_author:
+        author_dir = LIBRARY_INDEX.resolve_author_dir_name(primary_author)
+    else:
+        author_dir = LIBRARY_INDEX.resolve_author_dir_name(raw_author or "Unknown Author")
+
+    clean_title = clean_book_lookup_title(str(job.get("title") or job.get("rawTitle") or "Audiobook"))
+    clean_title = _INLINE_READ_BY_RE.sub(" ", clean_title).strip()
+    clean_title = sanitize_path_component(clean_title or "Audiobook")
+
+    emb = inspect_embedded_audio_tags(sample_audio) if sample_audio else {}
+    job_series = re.sub(r"\s+series\s*$", "", str(job.get("series") or "").strip(), flags=re.I).strip()
+    emb_series = re.sub(r"\s+series\s*$", "", str(emb.get("series") or "").strip(), flags=re.I).strip()
+    snum = str(job.get("seriesNum") or emb.get("part") or "").strip()
+    if snum.isdigit():
+        snum = str(int(snum))
+
+    existing_series_by_key: dict[str, str] = {}
+    for b in LIBRARY_INDEX.list_books():
+        if normalize_author_key(b.get("author", "")) == normalize_author_key(author_dir) and b.get("series"):
+            bs = re.sub(r"\s+series\s*$", "", b["series"].strip(), flags=re.I).strip()
+            sk = normalize_series_key(bs)
+            if sk:
+                existing_series_by_key.setdefault(sk, bs)
+
+    chosen_series = job_series
+    if emb_series and normalize_series_key(emb_series) in existing_series_by_key:
+        chosen_series = existing_series_by_key[normalize_series_key(emb_series)]
+    elif job_series and normalize_series_key(job_series) in existing_series_by_key:
+        chosen_series = existing_series_by_key[normalize_series_key(job_series)]
+    elif not chosen_series and emb_series:
+        chosen_series = emb_series
+
+    chosen_series = sanitize_path_component(chosen_series) if chosen_series else ""
     year = str(job.get("year") or "").strip()
 
-    if series and snum:
-        if snum.isdigit():
-            snum_fmt = f"{int(snum):02d}"
-        else:
-            snum_fmt = sanitize_path_component(snum)
-        folder = f"{series} {snum_fmt} - {title}"
+    if chosen_series and snum:
+        snum_fmt = f"{int(snum):02d}" if snum.isdigit() else sanitize_path_component(snum)
+        folder = f"{chosen_series} {snum_fmt} - {clean_title}"
     else:
-        folder = title
-
+        folder = clean_title
     if year and f"({year})" not in folder:
         folder = f"{folder} ({year})"
-    return author_dir, sanitize_path_component(folder)
+
+    return {
+        "author": author_dir,
+        "title": clean_title,
+        "series": chosen_series,
+        "seriesNum": snum,
+        "year": year,
+        "folder": sanitize_path_component(folder),
+    }
+
+
+def format_target_book_folder(job: dict[str, Any]) -> tuple[str, str]:
+    meta = resolve_canonical_import_metadata(job, sample_audio=None)
+    return meta["author"], meta["folder"]
+
+
+def normalize_audio_tags_lossless(
+    dest_dir: Path,
+    author: str,
+    series: str,
+    series_num: str,
+    title: str,
+) -> None:
+    """Losslessly unify album_artist and series album tags via ffmpeg stream copy so Plex groups series under one author."""
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        return
+    audio_files = _find_files_by_ext(dest_dir, {".m4b", ".m4a", ".mp3", ".flac"})
+    if not audio_files:
+        return
+
+    snum_fmt = f"{int(series_num):02d}" if str(series_num).isdigit() else str(series_num).strip()
+    desired_album = f"{series} {snum_fmt} - {title}".strip() if (series and snum_fmt) else title
+    grouping = f"{series}, Book {int(series_num) if str(series_num).isdigit() else series_num}" if (series and series_num) else ""
+
+    for af in audio_files:
+        tags = inspect_embedded_audio_tags(af)
+        cur_aa = tags.get("album_artist") or tags.get("artist") or ""
+        cur_alb = tags.get("album") or ""
+        needs_aa = cur_aa.strip() != author.strip()
+        needs_alb = bool(series and snum_fmt and series.lower() not in cur_alb.lower())
+        if not (needs_aa or needs_alb):
+            continue
+
+        ext = af.suffix.lower()
+        tmp_out = af.with_name(f".tagtmp_{secrets.token_hex(4)}{ext}")
+        cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(af)]
+        if ext in (".m4b", ".m4a"):
+            cmd.extend(["-map", "0:a", "-map", "0:v?", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-disposition:v:0", "attached_pic"])
+        else:
+            cmd.extend(["-map", "0", "-map_metadata", "0", "-c", "copy"])
+        cmd.extend(["-metadata", f"album_artist={author}", "-metadata", f"artist={author}"])
+        if desired_album:
+            cmd.extend(["-metadata", f"album={desired_album}", "-metadata", f"sort_album={desired_album}"])
+        if grouping:
+            cmd.extend(["-metadata", f"grouping={grouping}"])
+        cmd.append(str(tmp_out))
+
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+            if res.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 32768:
+                tmp_out.replace(af)
+            elif tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"[TAG NORM WARN] {af.name}: {exc}", file=sys.stderr)
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
 
 
 def _find_files_by_ext(root: Path, exts: set[str]) -> list[Path]:
@@ -2694,7 +3036,6 @@ def _fallback_extract_archives(src_dir: Path, password: str) -> None:
     archives = _find_files_by_ext(src_dir, ARCHIVE_EXTS)
     if not archives:
         return
-    # Prefer .part01.rar / .part1.rar or non-.partXX.rar primary volumes
     primary: list[Path] = []
     for a in archives:
         low = a.name.lower()
@@ -2706,31 +3047,42 @@ def _fallback_extract_archives(src_dir: Path, password: str) -> None:
     extract_dir = src_dir / "_extracted"
     extract_dir.mkdir(parents=True, exist_ok=True)
 
-    for arch in primary:
-        ext = arch.suffix.lower()
-        if ext == ".rar" and shutil.which("unrar"):
-            pw_arg = f"-p{password}" if password else "-p-"
-            subprocess.run(
-                ["unrar", "x", "-o+", "-y", pw_arg, str(arch), str(extract_dir) + "/"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=600,
-                check=False,
-            )
-        else:
-            seven = shutil.which("7zz") or shutil.which("7z")
-            if seven:
-                cmd = [seven, "x", "-aoa", "-y"]
-                if password:
-                    cmd.append(f"-p{password}")
-                cmd.extend([f"-o{extract_dir}", str(arch)])
+    forum_host = (urllib.parse.urlparse(ABOOK_BASE_URL).hostname or "").strip().lower()
+    extra_pws = [p.strip() for p in os.environ.get("FALLBACK_ARCHIVE_PASSWORDS", "").split(",") if p.strip()]
+    pw_candidates: list[str] = []
+    for cand in [password, forum_host, *extra_pws, ""]:
+        c = str(cand or "").strip()
+        if c not in pw_candidates:
+            pw_candidates.append(c)
+
+    for pw in pw_candidates:
+        for arch in primary:
+            ext = arch.suffix.lower()
+            if ext == ".rar" and shutil.which("unrar"):
+                pw_arg = f"-p{pw}" if pw else "-p-"
                 subprocess.run(
-                    cmd,
+                    ["unrar", "x", "-o+", "-y", pw_arg, str(arch), str(extract_dir) + "/"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=600,
                     check=False,
                 )
+            else:
+                seven = shutil.which("7zz") or shutil.which("7z")
+                if seven:
+                    cmd = [seven, "x", "-aoa", "-y"]
+                    if pw:
+                        cmd.append(f"-p{pw}")
+                    cmd.extend([f"-o{extract_dir}", str(arch)])
+                    subprocess.run(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=600,
+                        check=False,
+                    )
+        if _find_files_by_ext(extract_dir, AUDIO_EXTS):
+            return
 
 
 def trigger_plex_audiobook_scan(dest_dir: Path) -> None:
@@ -2804,12 +3156,244 @@ def push_plex_poster_for_folder(dest_dir: Path, cover_bytes: bytes) -> bool:
     return False
 
 
-def _async_push_plex_poster_after_scan(dest_dir: Path, cover_bytes: bytes) -> None:
+_PLEX_SERIES_SYNC_LOCK = threading.Lock()
+
+
+def sync_plex_series_metadata(target_series_key: str = "") -> dict[str, int]:
+    """Group multi-book series in Plex Audiobooks via Collections, clickable Style links, reading-order titleSort, and ordered Series Playlists."""
+    cfg = get_plex_server_config()
+    tok = cfg["token"]
+    mid = cfg["machine_id"]
+    if not tok:
+        return {"albumsUpdated": 0, "collectionsUpdated": 0, "playlistsSynced": 0}
+
+    with _PLEX_SERIES_SYNC_LOCK:
+        hdr = {"Accept": "application/json", "X-Plex-Token": tok}
+
+        def _plex_json(method: str, path: str) -> dict[str, Any]:
+            req = urllib.request.Request(f"{PLEX_URL}{path}", headers=hdr, method=method)
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+                return json.loads(body) if body.strip() else {}
+
+        try:
+            _plex_json("PUT", f"/library/sections/{PLEX_AUDIOBOOK_SECTION_ID}/prefs?enableTrackOffsets=1")
+        except Exception:
+            pass
+
+        albums = (
+            _plex_json("GET", f"/library/sections/{PLEX_AUDIOBOOK_SECTION_ID}/all?type=9")
+            .get("MediaContainer", {})
+            .get("Metadata")
+            or []
+        )
+
+        series_groups: dict[str, list[dict[str, Any]]] = {}
+        display_names: dict[str, str] = {}
+
+        for alb in albums:
+            rk = str(alb.get("ratingKey") or "")
+            if not rk:
+                continue
+            full_list = (
+                _plex_json("GET", f"/library/metadata/{rk}")
+                .get("MediaContainer", {})
+                .get("Metadata")
+                or []
+            )
+            full = full_list[0] if full_list else alb
+            tracks = (
+                _plex_json("GET", f"/library/metadata/{rk}/children")
+                .get("MediaContainer", {})
+                .get("Metadata")
+                or []
+            )
+            part_file = (
+                (((tracks[0].get("Media") or [{}])[0].get("Part") or [{}])[0]).get("file") or ""
+                if tracks
+                else ""
+            )
+            folder_name = Path(part_file).parent.name if part_file else ""
+            pf = LibraryIndex.parse_folder(folder_name) if folder_name else {"series": "", "seriesNum": "", "title": "", "year": ""}
+            if not pf["series"]:
+                pf_alt = LibraryIndex.parse_folder(str(full.get("titleSort") or full.get("title") or ""))
+                if pf_alt["series"]:
+                    pf = pf_alt
+
+            raw_series = re.sub(r"\s+series\s*$", "", pf["series"].strip(), flags=re.I).strip()
+            if not raw_series:
+                existing_colls = full.get("Collection") or []
+                if existing_colls:
+                    raw_series = re.sub(
+                        r"\s+series\s*$",
+                        "",
+                        str(existing_colls[0].get("tag") or "").strip(),
+                        flags=re.I,
+                    ).strip()
+
+            skey = normalize_series_key(raw_series)
+            if not skey:
+                continue
+            if target_series_key and skey != target_series_key:
+                continue
+
+            if skey not in display_names or (len(raw_series) < len(display_names[skey]) and len(raw_series) >= 3):
+                display_names[skey] = raw_series
+
+            clean_btitle = pf["title"] or str(full.get("title") or "").strip()
+            snum = pf["seriesNum"]
+            series_groups.setdefault(skey, []).append(
+                {
+                    "rk": rk,
+                    "author": str(full.get("parentTitle") or ""),
+                    "title": clean_btitle,
+                    "albumTitle": str(full.get("title") or ""),
+                    "seriesNum": snum,
+                    "existingColls": [str(c.get("tag") or "") for c in (full.get("Collection") or []) if c.get("tag")],
+                    "existingStyles": [str(s.get("tag") or "") for s in (full.get("Style") or []) if s.get("tag")],
+                }
+            )
+
+        albums_updated = 0
+        for skey, entries in series_groups.items():
+            canon_base = display_names[skey]
+            coll_title = format_series_collection_title(canon_base)
+            if not coll_title:
+                continue
+            entries.sort(
+                key=lambda e: (
+                    parse_series_num_float(e["seriesNum"]),
+                    e["title"].lower(),
+                )
+            )
+            for idx, ent in enumerate(entries, start=1):
+                snum = ent["seriesNum"]
+                if snum and snum.isdigit():
+                    num_padded = f"{int(snum):02d}"
+                elif snum:
+                    num_padded = snum
+                else:
+                    num_padded = f"{idx:02d}"
+                sort_val = f"{canon_base} {num_padded} - {ent['title']}".strip(" -")
+
+                merged_colls = [coll_title] + [c for c in ent["existingColls"] if c.lower() != coll_title.lower()]
+                merged_styles = [coll_title] + [s for s in ent["existingStyles"] if s.lower() != coll_title.lower()]
+                qdict: dict[str, str] = {
+                    "type": "9",
+                    "id": ent["rk"],
+                    "titleSort.value": sort_val,
+                    "titleSort.locked": "1",
+                    "collection.locked": "1",
+                    "style.locked": "1",
+                }
+                for ci, ctag in enumerate(merged_colls[:4]):
+                    qdict[f"collection[{ci}].tag.tag"] = ctag
+                for si, stag in enumerate(merged_styles[:4]):
+                    qdict[f"style[{si}].tag.tag"] = stag
+
+                _plex_json("PUT", f"/library/sections/{PLEX_AUDIOBOOK_SECTION_ID}/all?" + urllib.parse.urlencode(qdict))
+                albums_updated += 1
+
+        collections_updated = 0
+        colls = (
+            _plex_json("GET", f"/library/sections/{PLEX_AUDIOBOOK_SECTION_ID}/collections")
+            .get("MediaContainer", {})
+            .get("Metadata")
+            or []
+        )
+        coll_by_skey = {
+            normalize_series_key(re.sub(r"\s+series\s*$", "", str(c.get("title") or ""), flags=re.I)): c
+            for c in colls
+        }
+        for skey, entries in series_groups.items():
+            cobj = coll_by_skey.get(skey)
+            if not cobj or not cobj.get("ratingKey"):
+                continue
+            crk = str(cobj["ratingKey"])
+            order_steps = [
+                f"#{e['seriesNum'] or i} {e['title']}"
+                for i, e in enumerate(entries, start=1)
+            ]
+            summary_txt = f"Series Reading Order ({len(entries)} Audiobook{'s' if len(entries) != 1 else ''}): " + " -> ".join(order_steps)
+            cq = urllib.parse.urlencode(
+                {
+                    "type": "18",
+                    "id": crk,
+                    "summary.value": summary_txt[:1800],
+                    "summary.locked": "1",
+                }
+            )
+            try:
+                _plex_json("PUT", f"/library/metadata/{crk}/prefs?collectionMode=2&collectionSort=1")
+                _plex_json("PUT", f"/library/sections/{PLEX_AUDIOBOOK_SECTION_ID}/all?{cq}")
+                collections_updated += 1
+            except Exception as exc:
+                print(f"[PLEX COLL WARN] {cobj.get('title')}: {exc}", file=sys.stderr)
+
+        playlists_synced = 0
+        if mid:
+            existing_pls = (
+                _plex_json("GET", "/playlists?playlistType=audio")
+                .get("MediaContainer", {})
+                .get("Metadata")
+                or []
+            )
+            pl_by_title = {
+                str(pl.get("title") or "").strip().lower(): str(pl.get("ratingKey") or "")
+                for pl in existing_pls
+                if not pl.get("smart")
+            }
+            for skey, entries in series_groups.items():
+                if len(entries) < 2:
+                    continue
+                pl_title = format_series_collection_title(display_names[skey])
+                if not pl_title:
+                    continue
+                rks_csv = ",".join(e["rk"] for e in entries)
+                uri = f"server://{mid}/com.plexapp.plugins.library/library/metadata/{rks_csv}"
+                pl_rk = pl_by_title.get(pl_title.lower(), "")
+                try:
+                    if pl_rk:
+                        _plex_json("DELETE", f"/playlists/{pl_rk}/items")
+                        _plex_json("PUT", f"/playlists/{pl_rk}/items?" + urllib.parse.urlencode({"uri": uri}))
+                    else:
+                        _plex_json(
+                            "POST",
+                            "/playlists?"
+                            + urllib.parse.urlencode(
+                                {
+                                    "type": "audio",
+                                    "title": pl_title,
+                                    "smart": "0",
+                                    "uri": uri,
+                                }
+                            ),
+                        )
+                    playlists_synced += 1
+                except Exception as exc:
+                    print(f"[PLEX PLAYLIST WARN] {pl_title}: {exc}", file=sys.stderr)
+
+        return {
+            "albumsUpdated": albums_updated,
+            "collectionsUpdated": collections_updated,
+            "playlistsSynced": playlists_synced,
+        }
+
+
+def _async_post_scan_plex_sync(dest_dir: Path, cover_bytes: bytes, series_name: str = "") -> None:
     def _worker() -> None:
+        poster_done = not bool(cover_bytes)
+        skey = normalize_series_key(series_name)
         for delay in (4.0, 7.0, 12.0):
             time.sleep(delay)
-            if push_plex_poster_for_folder(dest_dir, cover_bytes):
-                return
+            if not poster_done:
+                poster_done = push_plex_poster_for_folder(dest_dir, cover_bytes)
+            try:
+                res = sync_plex_series_metadata(target_series_key=skey)
+                if poster_done and (not skey or res.get("albumsUpdated", 0) > 0):
+                    return
+            except Exception as exc:
+                print(f"[PLEX SERIES SYNC WARN] {exc}", file=sys.stderr)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -2826,11 +3410,12 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
     if not audio_files:
         raise RuntimeError("Download completed, but no audio files (.m4b/.mp3/.flac) were found after extraction.")
 
-    author_dir_name, book_dir_name = format_target_book_folder(job)
+    canon = resolve_canonical_import_metadata(job, sample_audio=audio_files[0])
+    author_dir_name = canon["author"]
+    book_dir_name = canon["folder"]
     dest_dir = PLEX_AUDIOBOOKS_DIR / author_dir_name / book_dir_name
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # Determine common parent of audio files so multi-disc or multi-book subfolders stay neat
     audio_parents = {p.parent for p in audio_files}
     base_root = Path(os.path.commonpath([str(p) for p in audio_files]))
     if base_root.is_file():
@@ -2844,7 +3429,14 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
         shutil.move(str(af), str(target))
         moved_count += 1
 
-    # Bring over companion cover art & metadata files
+    normalize_audio_tags_lossless(
+        dest_dir,
+        author=author_dir_name,
+        series=canon["series"],
+        series_num=canon["seriesNum"],
+        title=canon["title"],
+    )
+
     for extra in _find_files_by_ext(host_storage, IMAGE_EXTS | META_EXTS):
         target = dest_dir / extra.name
         if not target.exists():
@@ -2853,7 +3445,6 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
             except Exception:
                 pass
 
-    # Preserve original audiobook/archive cover as audiobook_cover.jpg
     cover_target = dest_dir / "cover.jpg"
     abook_cover_target = dest_dir / "audiobook_cover.jpg"
     existing_imgs = [
@@ -2876,11 +3467,10 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
         except Exception:
             pass
 
-    # Prefer First-Edition print dust jacket for cover.jpg & Plex poster; fall back to audiobook cover
     first_ed_bytes, _ = FIRST_ED_COVERS.fetch_cover_bytes(
-        str(job.get("author") or author_dir_name),
-        str(job.get("title") or book_dir_name),
-        series=str(job.get("series") or ""),
+        author_dir_name,
+        canon["title"],
+        series=canon["series"],
     )
     active_poster_bytes = b""
     if first_ed_bytes:
@@ -2892,7 +3482,6 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
     elif cover_target.exists():
         active_poster_bytes = cover_target.read_bytes()
 
-    # Ensure readable permissions for Plex container
     try:
         for root, dirs, files in os.walk(dest_dir):
             os.chmod(root, 0o775)
@@ -2903,7 +3492,6 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
     except Exception:
         pass
 
-    # Clean up temporary SABnzbd completed directory so storage isn't duplicated
     try:
         if host_storage.is_dir() and PLEX_AUDIOBOOKS_DIR not in host_storage.parents:
             shutil.rmtree(host_storage, ignore_errors=True)
@@ -2912,8 +3500,8 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
 
     LIBRARY_INDEX.refresh(force=True)
     trigger_plex_audiobook_scan(dest_dir)
-    if active_poster_bytes:
-        _async_push_plex_poster_after_scan(dest_dir, active_poster_bytes)
+    if active_poster_bytes or canon["series"]:
+        _async_post_scan_plex_sync(dest_dir, active_poster_bytes, series_name=canon["series"])
     return f"{author_dir_name}/{book_dir_name} ({moved_count} track{'s' if moved_count != 1 else ''})"
 
 
@@ -3056,6 +3644,66 @@ class JobManager:
             finally:
                 self._work_queue.task_done()
 
+    def retry_job(self, job_id: str, requested_by: str) -> dict[str, Any]:
+        with self._lock:
+            existing = self.jobs.get(job_id)
+            if not existing:
+                raise RuntimeError(f"Job '{job_id}' not found.")
+            if existing.get("state") in self.ACTIVE_STATES:
+                return self.public_view(existing)
+            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+            existing.update(
+                {
+                    "requestedBy": requested_by or existing.get("requestedBy", "plex"),
+                    "updatedAt": now_iso,
+                    "state": "queued",
+                    "stageLabel": "Re-queued for Usenet resolution…",
+                    "progress": 4,
+                    "error": "",
+                    "sabNzoId": "",
+                    "speed": "",
+                    "eta": "",
+                }
+            )
+            self._save()
+        self._work_queue.put(job_id)
+        return self.public_view(existing)
+
+    def _try_alternate_editions(self, orig_did: str, unlocked: dict[str, Any]) -> tuple[dict[str, Any], bytes, str, str] | None:
+        btitle = clean_book_lookup_title(str(unlocked.get("title") or ""))
+        author = str(unlocked.get("author") or "").strip()
+        if not btitle or len(btitle) < 3:
+            return None
+        try:
+            candidates = ABOOK.search(f"{author} {btitle}".strip())
+        except Exception:
+            return None
+        tried = 0
+        for cand in candidates:
+            cid = str(cand.get("id") or "").strip()
+            if not cid or cid == str(orig_did) or cand.get("isCollection"):
+                continue
+            if author and cand.get("author") and not author_matches(cand["author"], author):
+                continue
+            ct = clean_book_lookup_title(str(cand.get("title") or ""))
+            if not _titles_equivalent(ct, btitle):
+                continue
+            tried += 1
+            try:
+                alt_unlocked = ABOOK.unlock_discussion(cid)
+                nzb_bytes, src, eff_pw = resolve_search_string_to_nzb(
+                    alt_unlocked["search_string"],
+                    alt_unlocked.get("createdAt") or "",
+                    password=alt_unlocked["archive_password"],
+                    author=alt_unlocked.get("author") or author,
+                    title=alt_unlocked.get("title") or btitle,
+                )
+                return alt_unlocked, nzb_bytes, f"{src} [Alt #{cid}]", eff_pw
+            except Exception:
+                if tried >= 2:
+                    break
+        return None
+
     def _run_unlock_and_submit(self, job_id: str) -> None:
         try:
             with self._lock:
@@ -3080,11 +3728,29 @@ class JobManager:
                 progress=18,
             )
 
-            nzb_bytes, nzb_source = resolve_search_string_to_nzb(
-                unlocked["search_string"],
-                unlocked.get("createdAt") or "",
-                password=unlocked["archive_password"],
-            )
+            try:
+                nzb_bytes, nzb_source, eff_pw = resolve_search_string_to_nzb(
+                    unlocked["search_string"],
+                    unlocked.get("createdAt") or "",
+                    password=unlocked["archive_password"],
+                    author=str(unlocked.get("author") or ""),
+                    title=str(unlocked.get("title") or ""),
+                )
+            except Exception as primary_exc:
+                self.update(
+                    job_id,
+                    stageLabel="Primary Usenet post unavailable; checking alternate editions…",
+                    progress=21,
+                )
+                alt_res = self._try_alternate_editions(did, unlocked)
+                if not alt_res:
+                    raise primary_exc
+                unlocked, nzb_bytes, nzb_source, eff_pw = alt_res
+                did = str(unlocked.get("id") or did)
+
+            if eff_pw and eff_pw != unlocked.get("archive_password"):
+                unlocked["archive_password"] = eff_pw
+                self.update(job_id, archivePassword=eff_pw)
 
             clean_nzb_title = sanitize_path_component(
                 f"{unlocked.get('author', '')} - {unlocked.get('title', '')}".strip(" -")
@@ -3093,10 +3759,11 @@ class JobManager:
             nzo_id = submit_nzb_to_sabnzbd(
                 nzb_bytes,
                 f"{clean_nzb_title}.nzb",
-                password=unlocked["archive_password"],
+                password=eff_pw,
             )
             self.update(
                 job_id,
+                discussionId=did,
                 nzbSource=nzb_source,
                 sabNzoId=nzo_id,
                 state="downloading",
@@ -3504,6 +4171,21 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
                     requested_by=str(user.get("username") or "plex"),
                 )
                 self._send_json(200, {"jobs": jobs, "count": len(jobs)})
+                return
+
+            if path == "/api/jobs/retry":
+                body = self._read_json_body()
+                jid = str(body.get("jobId") or "").strip()
+                if not jid:
+                    self._send_json(400, {"error": "Missing jobId."})
+                    return
+                job = JOBS.retry_job(jid, requested_by=str(user.get("username") or "plex"))
+                self._send_json(200, {"job": job})
+                return
+
+            if path == "/api/plex/sync-series":
+                stats = sync_plex_series_metadata()
+                self._send_json(200, {"ok": True, **stats})
                 return
 
             self._send_json(404, {"error": "Endpoint not found."})

@@ -1451,6 +1451,7 @@
           : `<div class="job-thumb"></div>`;
         const metaBits = [];
         if (j.nzbSource) metaBits.push(`<span class="pill">${esc(j.nzbSource)}</span>`);
+        if (isErr) metaBits.push(`<button type="button" class="btn btn-amber btn-sm" onclick="retryJob('${esc(j.jobId)}')">&#8635; RETRY</button>`);
         if (j.speed) metaBits.push(`<span>${esc(j.speed)}</span>`);
         if (j.eta) metaBits.push(`<span>ETA ${esc(j.eta)}</span>`);
         if (j.requestedBy) metaBits.push(`<span>by ${esc(j.requestedBy)}</span>`);
@@ -1473,6 +1474,23 @@
           </div>
         `;
       }).join('');
+    }
+
+    async function retryJob(jobId) {
+      try {
+        const res = await api('/api/jobs/retry', {
+          method: 'POST',
+          body: JSON.stringify({ jobId: String(jobId) }),
+        });
+        if (res.job) {
+          state.jobs = [res.job, ...state.jobs.filter(x => x.jobId !== res.job.jobId)];
+          renderJobs();
+          renderCurrentTab();
+          scheduleJobPolling(true);
+        }
+      } catch (e) {
+        alert(`Retry failed: ${e.message}`);
+      }
     }
 
     async function triggerDownload(did) {

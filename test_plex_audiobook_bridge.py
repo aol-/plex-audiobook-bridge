@@ -169,6 +169,48 @@ class TestPlexAudiobookBridge(unittest.TestCase):
         self.assertIn("banks", bridge._author_surname_tokens("Iain M. Banks"))
         self.assertEqual(bridge._author_surname_tokens("Cixin Liu"), ["liu", "cixin"])
 
+    def test_usenet_token_normalization_and_subject_password_inference(self) -> None:
+        cands = bridge._candidate_queries("forum.ws ~ Cgtr39KIOmn")
+        self.assertEqual(cands[0], "Cgtr39KIOmn")
+        self.assertIn("forum.ws Cgtr39KIOmn", cands)
+
+        needles = [q.lower() for q in cands]
+        tsets = bridge._nntp_token_sets("forum.ws ~ Cgtr39KIOmn")
+        subj = 'PW forum.ws ~ "Cgtr39KIOmn.part01.rar" 25.00 MB yEnc (1/108)'
+        self.assertTrue(bridge._nntp_subject_matches(subj.lower(), needles, tsets))
+
+        nzb = bridge._synthesize_nzb_from_xover(
+            "alt.binaries.mp3.abooks",
+            [
+                [
+                    "23753477",
+                    subj,
+                    "poster@usenet",
+                    "Sat, 26 Mar 2016 16:31:48 GMT",
+                    "<seg1@usenet>",
+                    "",
+                    "255000",
+                ]
+            ],
+        )
+        self.assertEqual(bridge.infer_nzb_subject_password(nzb), "forum.ws")
+
+    def test_inline_read_by_narrator_and_series_collection_title(self) -> None:
+        parsed = bridge.parse_abook_subject(
+            "Cixin Liu - The Three-Body Problem Series #01 - The Three-Body Problem [Read by Rosalind Chao] (2024)"
+        )
+        self.assertEqual(parsed["title"], "The Three-Body Problem")
+        self.assertEqual(parsed["narrator"], "Rosalind Chao")
+        self.assertEqual(parsed["year"], "2024")
+        self.assertEqual(
+            bridge.format_series_collection_title("Remembrance of Earth's Past"),
+            "Remembrance of Earth's Past Series",
+        )
+        self.assertEqual(
+            bridge.format_series_collection_title("The Three-Body Problem Series"),
+            "The Three-Body Problem Series",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -100,6 +100,8 @@
     .btn:disabled { opacity: 0.52; cursor: not-allowed; transform: none; }
     .btn-green { border-color: rgba(0, 255, 102, 0.55); background: rgba(0, 255, 102, 0.13); color: var(--green); }
     .btn-green:hover:not(:disabled) { background: rgba(0, 255, 102, 0.25); box-shadow: 0 0 16px rgba(0, 255, 102, 0.22); }
+    .btn-amber { border-color: rgba(255, 183, 0, 0.55); background: rgba(255, 183, 0, 0.13); color: var(--amber); }
+    .btn-amber:hover:not(:disabled) { background: rgba(255, 183, 0, 0.24); box-shadow: 0 0 16px rgba(255, 183, 0, 0.20); }
     .btn-plex {
       border-color: rgba(229, 160, 13, 0.75);
       background: linear-gradient(135deg, rgba(229, 160, 13, 0.26), rgba(255, 183, 0, 0.14));
@@ -113,6 +115,126 @@
     .btn-ghost { border-color: var(--border); background: rgba(255, 255, 255, 0.03); color: var(--text-soft); }
     .btn-ghost:hover:not(:disabled) { border-color: var(--muted); color: #fff; background: rgba(255, 255, 255, 0.08); }
     .btn-sm { padding: 5px 10px; font-size: 0.70rem; }
+
+    /* Interactive Author & Series Links */
+    .author-link {
+      background: none; border: none; padding: 0; margin: 0;
+      font-family: var(--font-sans); font-size: 0.80rem; font-weight: 600;
+      color: var(--cyan); cursor: pointer; text-align: left;
+      display: inline-flex; align-items: center; gap: 4px;
+      text-decoration: underline dotted rgba(0, 240, 255, 0.42);
+      text-underline-offset: 3px; transition: color 0.15s, text-shadow 0.15s;
+    }
+    .author-link:hover {
+      color: #fff; text-decoration-color: var(--cyan);
+      text-shadow: 0 0 10px rgba(0, 240, 255, 0.45);
+    }
+    .series-chip {
+      background: rgba(255, 183, 0, 0.11);
+      border: 1px solid rgba(255, 183, 0, 0.38);
+      color: var(--amber);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.15s ease;
+    }
+    .series-chip:hover {
+      background: rgba(255, 183, 0, 0.24);
+      border-color: var(--amber);
+      color: #fff;
+      box-shadow: 0 0 12px rgba(255, 183, 0, 0.25);
+      transform: translateY(-1px);
+    }
+
+    /* Series / Author Hero Collection Banner */
+    .collection-banner {
+      border: 1px solid rgba(255, 183, 0, 0.36);
+      border-radius: 10px;
+      background: linear-gradient(135deg, rgba(18, 26, 46, 0.90), rgba(10, 16, 30, 0.92));
+      padding: 18px 20px;
+      margin-bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    }
+    .collection-banner.author-mode {
+      border-color: rgba(0, 240, 255, 0.38);
+    }
+    .collection-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 14px;
+    }
+    .collection-kicker {
+      font-size: 0.68rem;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--amber);
+      margin-bottom: 4px;
+    }
+    .collection-banner.author-mode .collection-kicker { color: var(--cyan); }
+    .collection-heading {
+      font-family: var(--font-sans);
+      font-size: 1.32rem;
+      font-weight: 800;
+      color: #fff;
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .collection-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .collection-series-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border);
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+    .section-divider {
+      margin: 22px 0 12px;
+      padding-bottom: 6px;
+      border-bottom: 1px dashed var(--border);
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+
+    /* Alternate Edition Dropdown on Cards */
+    .edition-picker {
+      margin-top: 6px;
+      width: 100%;
+      max-width: 100%;
+      background: rgba(3, 8, 18, 0.9);
+      color: var(--text-soft);
+      border: 1px solid rgba(0, 240, 255, 0.26);
+      border-radius: 5px;
+      padding: 4px 7px;
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      outline: none;
+    }
+    .edition-picker:focus { border-color: var(--cyan); }
 
     /* Auth Lock Screen */
     .lock-wrap { max-width: 520px; margin: 64px auto; }
@@ -168,7 +290,7 @@
       display: flex; justify-content: space-between; align-items: center; gap: 10px;
       margin-bottom: 12px; font-size: 0.78rem; font-weight: 700; color: var(--cyan);
     }
-    .job-list { display: flex; flex-direction: column; gap: 10px; }
+    .job-list { display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow-y: auto; padding-right: 4px; }
     .job-row {
       border: 1px solid var(--border); border-radius: 8px; background: rgba(3, 8, 18, 0.72);
       padding: 12px 14px; display: grid; grid-template-columns: 44px 1fr auto; gap: 12px; align-items: center;
@@ -177,8 +299,8 @@
       width: 44px; height: 60px; border-radius: 5px; object-fit: cover;
       background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border);
     }
+    .job-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
     .job-title { font-size: 0.83rem; font-weight: 700; color: #fff; }
-    .job-sub { font-size: 0.72rem; color: var(--text-soft); margin-top: 2px; }
     .job-stage { font-size: 0.72rem; color: var(--cyan); margin-top: 5px; }
     .job-stage.done { color: var(--green); }
     .job-stage.err { color: var(--red); }
@@ -208,11 +330,19 @@
       color: var(--green); border-color: rgba(0, 255, 102, 0.55);
       background: rgba(0, 255, 102, 0.11); box-shadow: 0 0 14px rgba(0, 255, 102, 0.14);
     }
+    .tab-btn.tab-series.active {
+      color: var(--amber); border-color: rgba(255, 183, 0, 0.60);
+      background: rgba(255, 183, 0, 0.12); box-shadow: 0 0 14px rgba(255, 183, 0, 0.16);
+    }
+    .tab-btn.tab-author.active {
+      color: var(--cyan); border-color: rgba(0, 240, 255, 0.60);
+      background: rgba(0, 240, 255, 0.12); box-shadow: 0 0 14px rgba(0, 240, 255, 0.16);
+    }
 
     /* Book Grid */
     .book-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(335px, 1fr));
       gap: 14px;
     }
     .book-card {
@@ -233,6 +363,12 @@
       position: relative;
     }
     .book-cover-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .series-num-ribbon {
+      position: absolute; top: 5px; left: 5px;
+      background: rgba(4, 8, 18, 0.88); border: 1px solid rgba(255, 183, 0, 0.55);
+      color: var(--amber); font-size: 0.65rem; font-weight: 800;
+      padding: 1px 6px; border-radius: 4px;
+    }
     .cover-fallback {
       padding: 8px; text-align: center; font-size: 0.64rem; color: var(--muted);
       line-height: 1.3; word-break: break-word;
@@ -242,9 +378,8 @@
       font-family: var(--font-sans); font-size: 0.96rem; font-weight: 700; color: #fff;
       line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
     }
-    .book-author { font-family: var(--font-sans); font-size: 0.80rem; color: var(--cyan); font-weight: 500; margin-top: 2px; }
-    .book-series { font-size: 0.71rem; color: var(--amber); margin-top: 2px; }
-    .spec-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+    .book-byline { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 4px; }
+    .spec-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
     .spec-tag {
       font-size: 0.65rem; padding: 2px 6px; border-radius: 4px;
       background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(120, 165, 230, 0.2);
@@ -257,16 +392,16 @@
     .book-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 4px; }
 
     /* Existing Plex Vault Table */
-    .vault-filter { margin-bottom: 12px; max-width: 380px; }
+    .vault-filter { margin-bottom: 12px; max-width: 420px; }
     .vault-grid {
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px;
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px;
     }
     .vault-item {
       border: 1px solid var(--border); border-radius: 7px; background: var(--panel-soft);
-      padding: 10px 13px;
+      padding: 11px 14px; display: flex; flex-direction: column; gap: 5px;
     }
-    .vault-book { font-family: var(--font-sans); font-size: 0.84rem; font-weight: 600; color: #fff; }
-    .vault-author { font-size: 0.72rem; color: var(--green); margin-top: 2px; }
+    .vault-book { font-family: var(--font-sans); font-size: 0.86rem; font-weight: 600; color: #fff; }
+    .vault-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
     /* Detail Modal */
     .modal-backdrop {
@@ -323,8 +458,8 @@
         <div class="lock-badge">&#9679; INVITE-ONLY // PLEX ENCLAVE</div>
         <h1 class="lock-title">Plex Audiobook Bridge</h1>
         <p class="lock-desc">
-          Search 112,000+ unabridged audiobooks, automatically unlock Usenet releases via your Flarum community,
-          download &amp; unpack through SABnzbd, and deliver straight into the <strong>Plex Audiobooks</strong> library.
+          Search 112,000+ unabridged audiobooks, click any <strong>Author</strong> or <strong>Series</strong> to browse complete bibliographies,
+          unlock Usenet releases via your Flarum community, and deliver straight into <strong>Plex Audiobooks</strong>.
         </p>
         <button id="plex-login-btn" type="button" class="btn btn-plex" onclick="startPlexLogin()">
           SIGN IN WITH PLEX &rarr;
@@ -356,7 +491,7 @@
           <button type="button" id="clear-search-btn" class="btn btn-ghost" style="display:none;" onclick="clearSearch()">CLEAR</button>
         </form>
         <div class="search-hint">
-          <span>Engine: Flarum auto-thank &rarr; 3-tier NZB (NZBIndex / Binsearch / Direct NNTP) &rarr; SABnzbd &rarr; Plex</span>
+          <span>Tip: click any <strong style="color:var(--cyan)">Author</strong> or <strong style="color:var(--amber)">Series #</strong> badge on a book, download, or vault item to view &amp; batch-download the whole series</span>
           <span>Shortcut: press <code>/</code> to focus search</span>
         </div>
       </section>
@@ -365,7 +500,7 @@
       <section id="queue-panel" class="queue-panel" style="display:none;">
         <div class="queue-hdr">
           <span id="queue-title">&#9889; ACTIVE &amp; RECENT DOWNLOAD PIPELINE</span>
-          <span id="queue-sub" style="font-size:0.70rem;color:var(--muted);font-weight:400;">Auto-updating via SABnzbd</span>
+          <span id="queue-sub" style="font-size:0.70rem;color:var(--muted);font-weight:400;">Click author or series on any download to grab more</span>
         </div>
         <div id="job-list" class="job-list"></div>
       </section>
@@ -375,6 +510,8 @@
         <button type="button" class="tab-btn active" data-tab="top" onclick="switchTab('top')">TRENDING (30 DAYS)</button>
         <button type="button" class="tab-btn" data-tab="recent" onclick="switchTab('recent')">NEW RELEASES</button>
         <button type="button" class="tab-btn" data-tab="search" id="tab-search-btn" style="display:none;" onclick="switchTab('search')">SEARCH RESULTS</button>
+        <button type="button" class="tab-btn tab-series" data-tab="series" id="tab-series-btn" style="display:none;" onclick="switchTab('series')">SERIES</button>
+        <button type="button" class="tab-btn tab-author" data-tab="author" id="tab-author-btn" style="display:none;" onclick="switchTab('author')">AUTHOR</button>
         <button type="button" class="tab-btn" data-tab="vault" id="tab-vault-btn" onclick="switchTab('vault')">IN PLEX VAULT</button>
       </nav>
 
@@ -391,6 +528,8 @@
   </div>
 
   <script>
+    const ACTIVE_JOB_STATES = ['queued', 'unlocking', 'resolving_nzb', 'downloading', 'importing'];
+
     const state = {
       user: null,
       tab: 'top',
@@ -398,6 +537,12 @@
       recent: [],
       searchResults: [],
       lastQuery: '',
+      authorView: null,
+      authorLoading: false,
+      seriesView: null,
+      seriesLoading: false,
+      selectedEditionBySlot: {},
+      batchSubmitting: false,
       jobs: [],
       vaultBooks: [],
       vaultLoaded: false,
@@ -406,10 +551,26 @@
       pollTimer: null,
     };
 
+    const bookMetaCache = new Map();
+
     function esc(str) {
       return String(str ?? '').replace(/[&<>"']/g, c => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
       }[c]));
+    }
+
+    function rememberBooks(list) {
+      for (const b of (list || [])) {
+        if (!b || !b.id) continue;
+        bookMetaCache.set(String(b.id), b);
+        if (Array.isArray(b.alternates)) {
+          for (const alt of b.alternates) {
+            if (alt && alt.id) {
+              bookMetaCache.set(String(alt.id), { ...b, ...alt, alternates: [] });
+            }
+          }
+        }
+      }
     }
 
     async function api(path, opts = {}) {
@@ -491,7 +652,6 @@
       msg.className = 'lock-status';
       msg.textContent = 'Requesting Plex OAuth handshake...';
 
-      // Open popup synchronously on click to avoid browser popup blockers
       const popup = window.open('about:blank', 'plex_bridge_oauth', 'width=620,height=720,menubar=no,toolbar=no');
 
       try {
@@ -558,6 +718,8 @@
         state.top = data.top || [];
         state.recent = data.recent || [];
         state.jobs = data.jobs || [];
+        rememberBooks(state.top);
+        rememberBooks(state.recent);
         if (data.library) updateLibraryCounters(data.library);
         renderJobs();
         renderCurrentTab();
@@ -573,7 +735,6 @@
       const q = input.value.trim();
       if (!q) return;
 
-      // Direct Flarum discussion URL paste -> offer immediate search/preview
       state.lastQuery = q;
       document.getElementById('clear-search-btn').style.display = 'inline-flex';
       const sbtn = document.getElementById('tab-search-btn');
@@ -590,12 +751,76 @@
         if (sort) params.set('sort', sort);
         const data = await api('/api/search?' + params.toString());
         state.searchResults = data.items || [];
+        rememberBooks(state.searchResults);
         sbtn.textContent = `SEARCH RESULTS (${state.searchResults.length})`;
         renderCurrentTab();
       } catch (err) {
         box.innerHTML = `<div class="empty-state" style="color:var(--red)">Search failed: ${esc(err.message)}</div>`;
       } finally {
         btn.disabled = false;
+      }
+    }
+
+    async function openAuthorView(authorName, seedId = '') {
+      const name = String(authorName || '').trim();
+      if (!name) return;
+      closeModal();
+
+      const abtn = document.getElementById('tab-author-btn');
+      abtn.style.display = 'inline-flex';
+      abtn.textContent = `AUTHOR: ${name.toUpperCase()}`;
+      state.authorLoading = true;
+      switchTab('author', false);
+
+      const box = document.getElementById('catalogue-container');
+      box.innerHTML = `<div class="empty-state">Loading all available audiobooks by <strong style="color:var(--cyan)">${esc(name)}</strong>&hellip;</div>`;
+      window.scrollTo({ top: Math.min(window.scrollY, 220), behavior: 'smooth' });
+
+      try {
+        const params = new URLSearchParams({ name });
+        if (seedId) params.set('seed', String(seedId));
+        const data = await api('/api/author?' + params.toString());
+        state.authorView = data;
+        state.authorLoading = false;
+        rememberBooks(data.books);
+        rememberBooks(data.collections);
+        abtn.textContent = `AUTHOR: ${name.toUpperCase()} (${data.totalBooks || 0})`;
+        renderCurrentTab();
+      } catch (err) {
+        state.authorLoading = false;
+        box.innerHTML = `<div class="empty-state" style="color:var(--red)">Failed loading author works: ${esc(err.message)}</div>`;
+      }
+    }
+
+    async function openSeriesView(seriesName, authorName = '', seedId = '') {
+      const name = String(seriesName || '').trim();
+      if (!name) return;
+      closeModal();
+
+      const sbtn = document.getElementById('tab-series-btn');
+      sbtn.style.display = 'inline-flex';
+      sbtn.textContent = `SERIES: ${name.toUpperCase()}`;
+      state.seriesLoading = true;
+      switchTab('series', false);
+
+      const box = document.getElementById('catalogue-container');
+      box.innerHTML = `<div class="empty-state">Loading complete <strong style="color:var(--amber)">${esc(name)}</strong> series in reading order&hellip;</div>`;
+      window.scrollTo({ top: Math.min(window.scrollY, 220), behavior: 'smooth' });
+
+      try {
+        const params = new URLSearchParams({ name });
+        if (authorName) params.set('author', String(authorName));
+        if (seedId) params.set('seed', String(seedId));
+        const data = await api('/api/series?' + params.toString());
+        state.seriesView = data;
+        state.seriesLoading = false;
+        rememberBooks(data.books);
+        rememberBooks(data.collections);
+        sbtn.textContent = `SERIES: ${name.toUpperCase()} (${data.totalBooks || 0})`;
+        renderCurrentTab();
+      } catch (err) {
+        state.seriesLoading = false;
+        box.innerHTML = `<div class="empty-state" style="color:var(--red)">Failed loading series: ${esc(err.message)}</div>`;
       }
     }
 
@@ -630,14 +855,50 @@
     function activeJobForDiscussion(did) {
       return state.jobs.find(j =>
         String(j.discussionId) === String(did) &&
-        ['unlocking', 'resolving_nzb', 'downloading', 'importing', 'completed'].includes(j.state)
+        [...ACTIVE_JOB_STATES, 'completed'].includes(j.state)
       );
     }
 
-    function renderBookCard(b) {
-      const seriesLine = b.series
-        ? `<div class="book-series">${esc(b.series)}${b.seriesNum ? ' #' + esc(b.seriesNum) : ''}</div>`
-        : '';
+    function getEffectiveEdition(b) {
+      const slotKey = String(b.id);
+      const chosenId = state.selectedEditionBySlot[slotKey];
+      if (!chosenId || String(chosenId) === String(b.id) || !Array.isArray(b.alternates)) {
+        return b;
+      }
+      const alt = b.alternates.find(a => String(a.id) === String(chosenId));
+      if (!alt) return b;
+      return {
+        ...b,
+        ...alt,
+        author: b.author,
+        series: b.series,
+        seriesNum: b.seriesNum,
+        inPlex: b.inPlex || alt.inPlex,
+        cover: alt.cover || b.cover,
+        alternates: b.alternates,
+        _slotPrimaryId: b.id,
+      };
+    }
+
+    function selectAlternateEdition(slotPrimaryId, chosenId) {
+      state.selectedEditionBySlot[String(slotPrimaryId)] = String(chosenId);
+      renderCurrentTab();
+    }
+
+    function renderAuthorButton(author, seedId = '') {
+      if (!author) return '';
+      return `<button type="button" class="author-link" data-action="open-author" data-author="${esc(author)}" data-seed="${esc(seedId)}" title="View all works by ${esc(author)}">${esc(author)}</button>`;
+    }
+
+    function renderSeriesButton(series, seriesNum = '', author = '', seedId = '') {
+      if (!series) return '';
+      const label = `${series}${seriesNum ? ' #' + seriesNum : ''}`;
+      return `<button type="button" class="series-chip" data-action="open-series" data-series="${esc(series)}" data-author="${esc(author)}" data-seed="${esc(seedId)}" title="View full ${esc(series)} series">&#128218; ${esc(label)}</button>`;
+    }
+
+    function renderBookCard(rawBook, showSeriesRibbon = false) {
+      const slotPrimaryId = rawBook.id;
+      const b = getEffectiveEdition(rawBook);
       const specs = [];
       if (b.inPlex) specs.push(`<span class="spec-tag in-plex">&#10003; IN PLEX</span>`);
       if (b.year) specs.push(`<span class="spec-tag">${esc(b.year)}</span>`);
@@ -648,11 +909,21 @@
       if (b.board) specs.push(`<span class="spec-tag">${esc(b.board)}</span>`);
       if (b.thanks) specs.push(`<span class="spec-tag" style="color:var(--amber)">&#9733; ${Number(b.thanks).toLocaleString()}</span>`);
 
-      const coverHtml = b.cover
-        ? `<img src="${esc(b.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.innerHTML='<div class=cover-fallback>AUDIOBOOK</div>'">`
-        : `<div class="cover-fallback">${esc(b.title || 'AUDIOBOOK')}</div>`;
+      const ribbonHtml = (showSeriesRibbon && b.seriesNum)
+        ? `<span class="series-num-ribbon">#${esc(b.seriesNum)}</span>`
+        : '';
 
-      const job = activeJobForDiscussion(b.id);
+      const coverHtml = b.cover
+        ? `${ribbonHtml}<img src="${esc(b.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`
+        : `${ribbonHtml}<div class="cover-fallback">${esc(b.title || 'AUDIOBOOK')}</div>`;
+
+      // Check if primary or any alternate edition has an active/completed job
+      const allIds = [String(rawBook.id), ...((rawBook.alternates || []).map(a => String(a.id)))];
+      const job = state.jobs.find(j =>
+        allIds.includes(String(j.discussionId)) &&
+        [...ACTIVE_JOB_STATES, 'completed'].includes(j.state)
+      );
+
       let actionBtn = '';
       if (job && job.state !== 'completed') {
         actionBtn = `<button type="button" class="btn btn-sm" disabled>${esc(job.state.toUpperCase())} (${job.progress || 0}%)</button>`;
@@ -666,15 +937,37 @@
         actionBtn = `<button type="button" class="${cls}" onclick="triggerDownload('${esc(b.id)}')">${lbl}</button>`;
       }
 
+      let editionSelectHtml = '';
+      if (Array.isArray(rawBook.alternates) && rawBook.alternates.length > 0) {
+        const allEditions = [rawBook, ...rawBook.alternates];
+        const curChosen = state.selectedEditionBySlot[String(slotPrimaryId)] || String(rawBook.id);
+        const fmtOpt = (ed, idx) => {
+          const bits = [idx === 0 ? 'Best Edition' : `Alt #${idx}`];
+          if (ed.narrator) bits.push(ed.narrator);
+          if (ed.year) bits.push(ed.year);
+          if (ed.size) bits.push(ed.size);
+          if (ed.thanks) bits.push(`★${ed.thanks}`);
+          return bits.join(' · ');
+        };
+        editionSelectHtml = `
+          <select class="edition-picker" onchange="selectAlternateEdition('${esc(slotPrimaryId)}', this.value)" title="Choose release edition / narrator">
+            ${allEditions.map((ed, idx) => `<option value="${esc(ed.id)}" ${String(ed.id) === String(curChosen) ? 'selected' : ''}>${esc(fmtOpt(ed, idx))}</option>`).join('')}
+          </select>
+        `;
+      }
+
       return `
         <article class="book-card">
           <div class="book-cover-wrap">${coverHtml}</div>
           <div class="book-body">
             <div>
               <div class="book-title" title="${esc(b.rawTitle || b.title)}">${esc(b.title || b.rawTitle)}</div>
-              ${b.author ? `<div class="book-author">${esc(b.author)}</div>` : ''}
-              ${seriesLine}
+              <div class="book-byline">
+                ${renderAuthorButton(b.author, b.id)}
+                ${renderSeriesButton(b.series, b.seriesNum, b.author, b.id)}
+              </div>
               <div class="spec-tags">${specs.join('')}</div>
+              ${editionSelectHtml}
             </div>
             <div class="book-actions">
               ${actionBtn}
@@ -685,16 +978,195 @@
       `;
     }
 
+    function isBookAlreadyQueuedOrDone(rawBook, includeInPlex = true) {
+      if (includeInPlex && rawBook.inPlex) return true;
+      const allIds = [String(rawBook.id), ...((rawBook.alternates || []).map(a => String(a.id)))];
+      return state.jobs.some(j =>
+        allIds.includes(String(j.discussionId)) &&
+        [...ACTIVE_JOB_STATES, ...(includeInPlex ? ['completed'] : [])].includes(j.state)
+      );
+    }
+
+    async function downloadCollectionBatch(mode, includeAlreadyInPlex = false) {
+      const view = mode === 'series' ? state.seriesView : state.authorView;
+      if (!view || !Array.isArray(view.books)) return;
+
+      const candidates = view.books
+        .filter(rawBook => !isBookAlreadyQueuedOrDone(rawBook, !includeAlreadyInPlex))
+        .map(rawBook => getEffectiveEdition(rawBook));
+
+      if (candidates.length === 0) {
+        alert('Every book in this list is already in Plex or actively queued!');
+        return;
+      }
+
+      if (includeAlreadyInPlex && view.inPlexCount > 0) {
+        if (!confirm(`Queue all ${candidates.length} books (including ${view.inPlexCount} already in Plex)?`)) {
+          return;
+        }
+      }
+
+      state.batchSubmitting = true;
+      renderCurrentTab();
+
+      try {
+        const items = candidates.map(b => ({
+          discussionId: String(b.id),
+          title: b.title || b.rawTitle || '',
+          author: b.author || '',
+          series: b.series || '',
+          seriesNum: b.seriesNum || '',
+          year: b.year || '',
+          cover: b.cover || '',
+        }));
+        const res = await api('/api/download/batch', {
+          method: 'POST',
+          body: JSON.stringify({ items }),
+        });
+        const newJobs = res.jobs || [];
+        const newIds = new Set(newJobs.map(j => j.jobId));
+        state.jobs = [...newJobs, ...state.jobs.filter(j => !newIds.has(j.jobId))];
+        renderJobs();
+        scheduleJobPolling(true);
+      } catch (e) {
+        alert(`Batch download failed: ${e.message}`);
+      } finally {
+        state.batchSubmitting = false;
+        renderCurrentTab();
+      }
+    }
+
+    function renderSeriesTab() {
+      const box = document.getElementById('catalogue-container');
+      if (state.seriesLoading) return;
+      const sv = state.seriesView;
+      if (!sv) {
+        box.innerHTML = `<div class="empty-state">Click any <strong style="color:var(--amber)">Series #</strong> badge on a book to view the complete series.</div>`;
+        return;
+      }
+
+      const missingBooks = (sv.books || []).filter(b => !isBookAlreadyQueuedOrDone(b, true));
+      const allBooks = (sv.books || []).filter(b => !isBookAlreadyQueuedOrDone(b, false));
+
+      const missingBtn = missingBooks.length > 0
+        ? `<button type="button" class="btn btn-green" ${state.batchSubmitting ? 'disabled' : ''} onclick="downloadCollectionBatch('series', false)">
+             &#11015; DOWNLOAD MISSING IN SERIES (${missingBooks.length} BOOK${missingBooks.length === 1 ? '' : 'S'})
+           </button>`
+        : `<button type="button" class="btn btn-green" disabled>&#10003; COMPLETE SERIES IN PLEX / QUEUED</button>`;
+
+      const allBtn = (allBooks.length > 0 && missingBooks.length !== (sv.books || []).length)
+        ? `<button type="button" class="btn btn-ghost" ${state.batchSubmitting ? 'disabled' : ''} onclick="downloadCollectionBatch('series', true)">
+             &#11015; DOWNLOAD ENTIRE SERIES (ALL ${sv.books.length})
+           </button>`
+        : '';
+
+      const collectionsHtml = (sv.collections && sv.collections.length > 0)
+        ? `<div class="section-divider">Omnibuses &amp; Multi-Book Box Sets (${sv.collections.length})</div>
+           <div class="book-grid">${sv.collections.map(c => renderBookCard(c, false)).join('')}</div>`
+        : '';
+
+      box.innerHTML = `
+        <div class="collection-banner">
+          <div class="collection-top">
+            <div>
+              <div class="collection-kicker">&#128218; Series Reading Order</div>
+              <div class="collection-heading">
+                <span>${esc(sv.series)}</span>
+                ${sv.author ? `<span style="font-size:0.86rem;font-weight:500;color:var(--muted)">by ${renderAuthorButton(sv.author, sv.books?.[0]?.id || '')}</span>` : ''}
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+                <span class="pill amber">${sv.totalBooks} BOOKS IN SERIES</span>
+                <span class="pill ok">${sv.inPlexCount} IN PLEX</span>
+                <span class="pill">${missingBooks.length} READY TO DOWNLOAD</span>
+              </div>
+            </div>
+            <div class="collection-actions">
+              ${missingBtn}
+              ${allBtn}
+            </div>
+          </div>
+        </div>
+        ${sv.books && sv.books.length
+          ? `<div class="book-grid">${sv.books.map(b => renderBookCard(b, true)).join('')}</div>`
+          : `<div class="empty-state">No individual releases found for series "${esc(sv.series)}".</div>`}
+        ${collectionsHtml}
+      `;
+    }
+
+    function renderAuthorTab() {
+      const box = document.getElementById('catalogue-container');
+      if (state.authorLoading) return;
+      const av = state.authorView;
+      if (!av) {
+        box.innerHTML = `<div class="empty-state">Click any <strong style="color:var(--cyan)">Author</strong> name on a book to view their complete bibliography.</div>`;
+        return;
+      }
+
+      const missingBooks = (av.books || []).filter(b => !isBookAlreadyQueuedOrDone(b, true));
+      const dlBtn = missingBooks.length > 0
+        ? `<button type="button" class="btn btn-green" ${state.batchSubmitting ? 'disabled' : ''} onclick="downloadCollectionBatch('author', false)">
+             &#11015; DOWNLOAD ALL MISSING BY AUTHOR (${missingBooks.length})
+           </button>`
+        : `<button type="button" class="btn btn-green" disabled>&#10003; ALL WORKS IN PLEX / QUEUED</button>`;
+
+      const seriesStrip = (av.seriesList && av.seriesList.length > 0)
+        ? `<div class="collection-series-strip">
+             <span>Series by ${esc(av.author)}:</span>
+             ${av.seriesList.map(s => `
+               <button type="button" class="series-chip" data-action="open-series" data-series="${esc(s.name)}" data-author="${esc(av.author)}" data-seed="${esc(s.sampleId || '')}">
+                 &#128218; ${esc(s.name)} (${s.count} book${s.count === 1 ? '' : 's'}${s.inPlexCount ? ` · ${s.inPlexCount} in Plex` : ''})
+               </button>
+             `).join('')}
+           </div>`
+        : '';
+
+      const collectionsHtml = (av.collections && av.collections.length > 0)
+        ? `<div class="section-divider">Omnibuses &amp; Collections (${av.collections.length})</div>
+           <div class="book-grid">${av.collections.map(c => renderBookCard(c, false)).join('')}</div>`
+        : '';
+
+      box.innerHTML = `
+        <div class="collection-banner author-mode">
+          <div class="collection-top">
+            <div>
+              <div class="collection-kicker">&#9998; Author Bibliography</div>
+              <div class="collection-heading"><span>${esc(av.author)}</span></div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+                <span class="pill">${av.totalBooks} WORKS AVAILABLE</span>
+                <span class="pill ok">${av.inPlexCount} IN PLEX</span>
+                <span class="pill amber">${missingBooks.length} READY TO DOWNLOAD</span>
+              </div>
+            </div>
+            <div class="collection-actions">
+              ${dlBtn}
+            </div>
+          </div>
+          ${seriesStrip}
+        </div>
+        ${av.books && av.books.length
+          ? `<div class="book-grid">${av.books.map(b => renderBookCard(b, true)).join('')}</div>`
+          : `<div class="empty-state">No audiobooks found for "${esc(av.author)}".</div>`}
+        ${collectionsHtml}
+      `;
+    }
+
     function renderVaultView(filterText = '') {
       const q = filterText.trim().toLowerCase();
       const filtered = q
-        ? state.vaultBooks.filter(x => x.author.toLowerCase().includes(q) || x.folder.toLowerCase().includes(q))
+        ? state.vaultBooks.filter(x =>
+            x.author.toLowerCase().includes(q) ||
+            x.folder.toLowerCase().includes(q) ||
+            (x.series || '').toLowerCase().includes(q)
+          )
         : state.vaultBooks;
       const itemsHtml = filtered.length
         ? `<div class="vault-grid">${filtered.map(x => `
             <div class="vault-item">
-              <div class="vault-book">${esc(x.folder)}</div>
-              <div class="vault-author">${esc(x.author)}</div>
+              <div class="vault-book">${esc(x.title || x.folder)}${x.year ? ` <span style="color:var(--muted);font-weight:400;font-size:0.76rem;">(${esc(x.year)})</span>` : ''}</div>
+              <div class="vault-meta">
+                ${renderAuthorButton(x.author)}
+                ${renderSeriesButton(x.series, x.seriesNum, x.author)}
+              </div>
             </div>
           `).join('')}</div>`
         : `<div class="empty-state">No audiobooks in Plex match "${esc(filterText)}".</div>`;
@@ -707,7 +1179,7 @@
       }
       box.innerHTML = `
         <div class="vault-filter">
-          <input type="search" id="vault-filter-input" class="search-input" placeholder="Filter ${state.vaultBooks.length} Plex audiobooks by author or title..." oninput="renderVaultView(this.value)">
+          <input type="search" id="vault-filter-input" class="search-input" placeholder="Filter ${state.vaultBooks.length} Plex audiobooks by author, series, or title..." oninput="renderVaultView(this.value)">
         </div>
         <div id="vault-results-wrap">${itemsHtml}</div>
       `;
@@ -718,6 +1190,14 @@
       if (state.tab === 'vault') {
         const curFilter = document.getElementById('vault-filter-input')?.value || '';
         renderVaultView(curFilter);
+        return;
+      }
+      if (state.tab === 'series') {
+        renderSeriesTab();
+        return;
+      }
+      if (state.tab === 'author') {
+        renderAuthorTab();
         return;
       }
 
@@ -735,7 +1215,7 @@
         return;
       }
 
-      box.innerHTML = `<div class="book-grid">${list.map(renderBookCard).join('')}</div>`;
+      box.innerHTML = `<div class="book-grid">${list.map(b => renderBookCard(b, false)).join('')}</div>`;
     }
 
     function renderJobs() {
@@ -746,7 +1226,7 @@
         return;
       }
       panel.style.display = 'block';
-      container.innerHTML = state.jobs.slice(0, 8).map(j => {
+      container.innerHTML = state.jobs.slice(0, 14).map(j => {
         const isDone = j.state === 'completed';
         const isErr = j.state === 'failed';
         const stageCls = isDone ? 'job-stage done' : isErr ? 'job-stage err' : 'job-stage';
@@ -764,7 +1244,11 @@
           <div class="job-row">
             ${thumb}
             <div>
-              <div class="job-title">${esc(j.title)} ${j.author ? `<span style="color:var(--muted);font-weight:400;">&mdash; ${esc(j.author)}</span>` : ''}</div>
+              <div class="job-title-row">
+                <span class="job-title">${esc(j.title)}</span>
+                ${renderAuthorButton(j.author, j.discussionId)}
+                ${renderSeriesButton(j.series, j.seriesNum, j.author, j.discussionId)}
+              </div>
               <div class="${stageCls}">${esc(stageTxt)}</div>
               <div class="prog-track">
                 <div class="prog-fill ${isErr ? 'err' : ''}" style="width:${isErr ? 100 : (j.progress || 5)}%"></div>
@@ -780,9 +1264,20 @@
       state.downloadingIds.add(String(did));
       renderCurrentTab();
       try {
+        const meta = bookMetaCache.get(String(did)) || {};
         const res = await api('/api/download', {
           method: 'POST',
-          body: JSON.stringify({ discussionId: String(did) }),
+          body: JSON.stringify({
+            discussionId: String(did),
+            meta: {
+              title: meta.title || meta.rawTitle || '',
+              author: meta.author || '',
+              series: meta.series || '',
+              seriesNum: meta.seriesNum || '',
+              year: meta.year || '',
+              cover: meta.cover || '',
+            },
+          }),
         });
         if (res.job) {
           state.jobs = [res.job, ...state.jobs.filter(x => x.jobId !== res.job.jobId)];
@@ -800,7 +1295,7 @@
 
     function scheduleJobPolling(immediate = false) {
       if (state.pollTimer) clearTimeout(state.pollTimer);
-      const hasActive = state.jobs.some(j => ['unlocking', 'resolving_nzb', 'downloading', 'importing'].includes(j.state));
+      const hasActive = state.jobs.some(j => ACTIVE_JOB_STATES.includes(j.state));
       const delay = immediate ? 1200 : (hasActive ? 2500 : 15000);
       state.pollTimer = setTimeout(async () => {
         try {
@@ -827,19 +1322,20 @@
       try {
         const res = await api(`/api/book/${encodeURIComponent(did)}`);
         const b = res.book;
-        const rows = [
-          ['Author', b.author],
-          ['Series', b.series ? `${b.series}${b.seriesNum ? ' #' + b.seriesNum : ''}` : ''],
-          ['Narrator', b.narrator],
-          ['Year', b.year],
-          ['Publisher', b.publisher],
-          ['Duration', b.duration],
-          ['Format', b.format],
-          ['Total Size', b.size],
-          ['Chapters', b.chapters],
-          ['Genre / Board', b.board],
-          ['Community Thanks', b.thanks ? `${b.thanks.toLocaleString()} ★` : ''],
-        ].filter(([, v]) => v);
+        rememberBooks([b]);
+
+        const htmlRows = [];
+        if (b.author) htmlRows.push(['Author', renderAuthorButton(b.author, b.id)]);
+        if (b.series) htmlRows.push(['Series', renderSeriesButton(b.series, b.seriesNum, b.author, b.id)]);
+        if (b.narrator) htmlRows.push(['Narrator', esc(b.narrator)]);
+        if (b.year) htmlRows.push(['Year', esc(b.year)]);
+        if (b.publisher) htmlRows.push(['Publisher', esc(b.publisher)]);
+        if (b.duration) htmlRows.push(['Duration', esc(b.duration)]);
+        if (b.format) htmlRows.push(['Format', esc(b.format)]);
+        if (b.size) htmlRows.push(['Total Size', esc(b.size)]);
+        if (b.chapters) htmlRows.push(['Chapters', esc(b.chapters)]);
+        if (b.board) htmlRows.push(['Genre / Board', esc(b.board)]);
+        if (b.thanks) htmlRows.push(['Community Thanks', `${esc(b.thanks.toLocaleString())} &#9733;`]);
 
         body.innerHTML = `
           <div class="modal-top">
@@ -847,8 +1343,8 @@
             <div>
               <h2 style="font-family:var(--font-sans);font-size:1.2rem;color:#fff;margin-bottom:6px;">${esc(b.title || b.rawTitle)}</h2>
               <div style="font-size:0.75rem;color:var(--muted);margin-bottom:12px;">${esc(b.rawTitle)}</div>
-              <div style="display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:0.76rem;margin-bottom:16px;">
-                ${rows.map(([k, v]) => `<span style="color:var(--muted)">${esc(k)}:</span><span style="color:var(--text)">${esc(v)}</span>`).join('')}
+              <div style="display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:0.76rem;margin-bottom:16px;align-items:center;">
+                ${htmlRows.map(([k, vHtml]) => `<span style="color:var(--muted)">${esc(k)}:</span><span>${vHtml}</span>`).join('')}
               </div>
               <div style="display:flex;gap:10px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-green" onclick="triggerDownload('${esc(b.id)}')">
@@ -868,6 +1364,20 @@
     function closeModal() {
       document.getElementById('detail-modal').classList.remove('open');
     }
+
+    // Delegated click handler for all Author links and Series chips across cards, jobs, vault, and modals
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === 'open-author') {
+        e.preventDefault();
+        openAuthorView(btn.dataset.author || '', btn.dataset.seed || '');
+      } else if (action === 'open-series') {
+        e.preventDefault();
+        openSeriesView(btn.dataset.series || '', btn.dataset.author || '', btn.dataset.seed || '');
+      }
+    });
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closeModal();

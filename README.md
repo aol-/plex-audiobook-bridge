@@ -5,6 +5,7 @@ Zero-dependency Python 3 web service and Usenet automation pipeline that lets in
 ## Key Features
 
 - **Invite-Only Plex OAuth 2.0 Gate** — Authenticates users via official Plex PIN popup handshake (`plex.tv/api/v2/pins`) and verifies membership against your Plex server's `ProcessedMachineIdentifier` and `shared_servers` ACL (matching Overseerr / Seerr invite-only semantics).
+- **Clickable Author Bibliographies & Full-Series Batch Downloads** — Click any author name or `Series #` badge (across search results, active downloads, or your existing Plex Vault) to browse all works by that author or view an entire series in reading order (`#1..#N`) with automatic best-edition selection, alternate narrator switchers, and 1-click **Download Missing in Series** rate-safe batch queueing.
 - **Self-Healing Flarum Session & Auto-Unlock** — Maintains CSRF + session cookies, re-authenticates automatically on session expiry, unlocks post #1 `[LIKE]` Thanks gates (`PATCH /api/posts/<id>`), and extracts hidden Usenet search tokens and optional archive passwords.
 - **3-Tier NZB Resolution Engine**:
   1. **NZBIndex JSON API** (`/api/search` -> `/download/<id>.nzb`)

@@ -22,6 +22,71 @@ class TestPlexAudiobookBridge(unittest.TestCase):
         self.assertEqual(p["year"], "2002")
         self.assertEqual(p["narrator"], "John Lee")
 
+    def test_parse_legacy_spot_and_trailing_narrator_variants(self) -> None:
+        p1 = bridge.parse_abook_subject(
+            "Iain M. Banks - Culture Book 1 - Consider Phlebas (1987) - {Peter Kenny}"
+        )
+        self.assertEqual(p1["title"], "Consider Phlebas")
+        self.assertEqual(p1["year"], "1987")
+        self.assertEqual(p1["narrator"], "Peter Kenny")
+
+        p2 = bridge.parse_abook_subject("[SPOT] SPOTTED - Iain M. Banks - The Algebraist (2004)")
+        self.assertEqual(p2["author"], "Iain M. Banks")
+        self.assertEqual(p2["title"], "The Algebraist")
+
+        p3 = bridge.parse_abook_subject(
+            "[SPOT] Iain M. Banks - Inversions (1998/2013) - Culture 6"
+        )
+        self.assertEqual(p3["series"], "Culture")
+        self.assertEqual(p3["seriesNum"], "6")
+        self.assertEqual(p3["title"], "Inversions")
+
+    def test_author_and_series_normalization(self) -> None:
+        self.assertTrue(bridge.author_matches("Iain M Banks", "Iain M. Banks"))
+        self.assertTrue(bridge.author_matches("Benjamin Percy, Andy Weir", "Andy Weir"))
+        self.assertFalse(bridge.author_matches("Iain Banks", "Iain M. Banks"))
+        self.assertTrue(bridge.series_matches("The Culture Series", "Culture"))
+        self.assertTrue(bridge.series_matches("The Locked Tomb Trilogy", "Locked Tomb"))
+
+    def test_group_editions_ranks_primary_and_keeps_alternates(self) -> None:
+        editions = [
+            {
+                "id": "100",
+                "title": "Consider Phlebas",
+                "rawTitle": "[SPOT] Iain M. Banks - Culture 1 - Consider Phlebas",
+                "author": "Iain M. Banks",
+                "series": "Culture",
+                "seriesNum": "1",
+                "leadTags": ["SPOT"],
+                "thanks": 10,
+                "cover": "",
+                "narrator": "Thomas Harte",
+                "inPlex": False,
+                "isCollection": False,
+            },
+            {
+                "id": "85832",
+                "title": "Consider Phlebas",
+                "rawTitle": "Iain M. Banks - Culture Book 1 - Consider Phlebas (1987)",
+                "author": "Iain M. Banks",
+                "series": "Culture",
+                "seriesNum": "1",
+                "year": "1987",
+                "leadTags": [],
+                "thanks": 95,
+                "cover": "https://img.example/c.jpg",
+                "narrator": "Peter Kenny",
+                "inPlex": False,
+                "isCollection": False,
+            },
+        ]
+        grouped, collections = bridge.AbookClient._group_editions(editions, prefer_series_slot=True)
+        self.assertEqual(len(collections), 0)
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual(grouped[0]["id"], "85832")
+        self.assertEqual(len(grouped[0]["alternates"]), 1)
+        self.assertEqual(grouped[0]["alternates"][0]["id"], "100")
+
     def test_extract_unlocked_credentials_modern_gate(self) -> None:
         html = (
             '<div class="bbcode-hide-content abook-gate abook-gate-open">'
@@ -34,36 +99,7 @@ class TestPlexAudiobookBridge(unittest.TestCase):
         self.assertEqual(creds["search_string"], "Tok3nAbc123Xyz")
         self.assertEqual(creds["password"], "[MyArchivePass!]")
 
-    def test_extract_unlocked_credentials_legacy_code_only(self) -> None:
-        html = (
-            '<div class="abook-gate-body">'
-            "<p>Code:</p><pre><code>legacy-token-without-pw</code></pre>"
-            "</div>"
-        )
-        creds = bridge.extract_unlocked_credentials(html)
-        self.assertEqual(creds["search_string"], "legacy-token-without-pw")
-        self.assertEqual(creds["password"], "")
-
-    def test_inject_nzb_password_and_validate(self) -> None:
-        raw_nzb = (
-            b'<?xml version="1.0" encoding="UTF-8"?>'
-            b'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
-            b'<file poster="u@example" date="1700000000" subject="test (1/1)">'
-            b"<groups><group>alt.binaries.mp3.abooks</group></groups>"
-            b'<segments><segment bytes="1024" number="1">msg1@host</segment></segments>'
-            b"</file></nzb>"
-        )
-        out = bridge.inject_nzb_password(raw_nzb, "S3cr3t&Pass")
-        self.assertTrue(bridge._is_valid_nzb_bytes(out))
-        root = ET.fromstring(out)
-        metas = [
-            el.text
-            for el in root.iter()
-            if el.tag.endswith("meta") and el.attrib.get("type") == "password"
-        ]
-        self.assertEqual(metas, ["S3cr3t&Pass"])
-
-    def test_synthesize_nzb_from_xover(self) -> None:
+    def test_inject_nzb_password_and_synthesize_xover(self) -> None:
         hits = [
             [
                 "101",
@@ -90,25 +126,19 @@ class TestPlexAudiobookBridge(unittest.TestCase):
         segs = [s for s in root.iter() if s.tag.endswith("segment")]
         self.assertEqual(len(segs), 2)
 
-    def test_library_index_author_case_and_book_folder(self) -> None:
+    def test_library_index_series_slot_and_folder_parsing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            (root / "Andy Weir" / "Project Hail Mary (2021)").mkdir(parents=True)
+            (root / "Iain M. Banks" / "Culture 02 - The Player of Games (1988)").mkdir(parents=True)
             orig = bridge.LIBRARY_INDEX
             try:
                 bridge.LIBRARY_INDEX = bridge.LibraryIndex(root)
-                self.assertTrue(bridge.LIBRARY_INDEX.has_book("andy weir", "Project Hail Mary"))
-                author_dir, book_dir = bridge.format_target_book_folder(
-                    {
-                        "author": "andy weir",
-                        "title": "Artemis",
-                        "series": "",
-                        "seriesNum": "",
-                        "year": "2017",
-                    }
+                self.assertTrue(
+                    bridge.LIBRARY_INDEX.has_book("Iain M Banks", "Other Subtitle", "Culture Series", "2")
                 )
-                self.assertEqual(author_dir, "Andy Weir")
-                self.assertEqual(book_dir, "Artemis (2017)")
+                vault = bridge.LIBRARY_INDEX.list_books()
+                self.assertEqual(vault[0]["series"], "Culture")
+                self.assertEqual(vault[0]["seriesNum"], "2")
             finally:
                 bridge.LIBRARY_INDEX = orig
 

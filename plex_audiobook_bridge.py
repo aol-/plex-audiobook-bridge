@@ -38,6 +38,7 @@ import html as html_mod
 import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -525,19 +526,47 @@ def verify_plex_pin_and_authorize(pin_id: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 class LibraryIndex:
+    _FOLDER_SERIES_RE = re.compile(
+        r"^(.+?)\s+(\d+(?:\.\d+)?)\s+-\s+(.+?)(?:\s*\((\d{4})\))?$"
+    )
+    _FOLDER_YEAR_RE = re.compile(r"^(.+?)\s*\((\d{4})\)\s*$")
+
     def __init__(self, root: Path) -> None:
         self.root = root
         self._lock = threading.Lock()
         self._ts = 0.0
         self._books: list[dict[str, str]] = []
         self._norm_titles: set[str] = set()
+        self._norm_series_slots: set[str] = set()
         self._author_map: dict[str, str] = {}
 
     @staticmethod
     def _norm(text: str) -> str:
-        s = re.sub(r"\(\d{4}\)", " ", text.lower())
+        s = re.sub(r"\(\d{4}\)", " ", str(text or "").lower())
         s = re.sub(r"[^a-z0-9]+", " ", s).strip()
         return s
+
+    @classmethod
+    def parse_folder(cls, folder_name: str) -> dict[str, str]:
+        ms = cls._FOLDER_SERIES_RE.match(folder_name.strip())
+        if ms:
+            raw_num = ms.group(2)
+            num_clean = str(int(raw_num)) if raw_num.isdigit() else raw_num
+            return {
+                "series": ms.group(1).strip(),
+                "seriesNum": num_clean,
+                "title": ms.group(3).strip(),
+                "year": (ms.group(4) or "").strip(),
+            }
+        my = cls._FOLDER_YEAR_RE.match(folder_name.strip())
+        if my:
+            return {
+                "series": "",
+                "seriesNum": "",
+                "title": my.group(1).strip(),
+                "year": my.group(2).strip(),
+            }
+        return {"series": "", "seriesNum": "", "title": folder_name.strip(), "year": ""}
 
     def refresh(self, force: bool = False) -> None:
         with self._lock:
@@ -545,6 +574,7 @@ class LibraryIndex:
                 return
             books: list[dict[str, str]] = []
             norm_titles: set[str] = set()
+            norm_series_slots: set[str] = set()
             author_map: dict[str, str] = {}
             if self.root.exists():
                 try:
@@ -553,24 +583,39 @@ class LibraryIndex:
                             continue
                         author_name = author_dir.name
                         author_map[author_name.lower()] = author_name
+                        na = self._norm(author_name)
                         for book_dir in sorted(author_dir.iterdir()):
                             if not book_dir.is_dir() or book_dir.name.startswith("."):
                                 continue
                             bname = book_dir.name
-                            books.append({"author": author_name, "folder": bname})
+                            pf = self.parse_folder(bname)
+                            books.append(
+                                {
+                                    "author": author_name,
+                                    "folder": bname,
+                                    "title": pf["title"],
+                                    "series": pf["series"],
+                                    "seriesNum": pf["seriesNum"],
+                                    "year": pf["year"],
+                                }
+                            )
                             nt = self._norm(bname)
                             if nt:
                                 norm_titles.add(nt)
-                                norm_titles.add(f"{self._norm(author_name)}::{nt}")
-                            # Also index stripped series prefix ("Series 01 - Title (2001)" -> "Title")
-                            if " - " in bname:
-                                tail = self._norm(bname.split(" - ", 1)[1])
-                                if tail:
-                                    norm_titles.add(f"{self._norm(author_name)}::{tail}")
+                                norm_titles.add(f"{na}::{nt}")
+                            if pf["title"]:
+                                pt = self._norm(pf["title"])
+                                if pt:
+                                    norm_titles.add(f"{na}::{pt}")
+                            if pf["series"] and pf["seriesNum"]:
+                                sk = normalize_series_key(pf["series"])
+                                if sk:
+                                    norm_series_slots.add(f"{na}::{sk}::{pf['seriesNum']}")
                 except Exception as exc:
                     print(f"[LIB WARN] Scan failed: {exc}", file=sys.stderr)
             self._books = books
             self._norm_titles = norm_titles
+            self._norm_series_slots = norm_series_slots
             self._author_map = author_map
             self._ts = time.time()
 
@@ -587,14 +632,25 @@ class LibraryIndex:
         cleaned = sanitize_path_component(author or "Unknown Author")
         return self._author_map.get(cleaned.lower(), cleaned)
 
-    def has_book(self, author: str, title: str) -> bool:
+    def has_book(
+        self,
+        author: str,
+        title: str,
+        series: str = "",
+        series_num: str = "",
+    ) -> bool:
+        self.refresh(False)
+        na = self._norm(author) if author else ""
+        if na and series and series_num:
+            sk = normalize_series_key(series)
+            snum = str(int(series_num)) if str(series_num).isdigit() else str(series_num).strip()
+            if sk and snum and f"{na}::{sk}::{snum}" in self._norm_series_slots:
+                return True
         if not title:
             return False
-        self.refresh(False)
         nt = self._norm(title)
         if not nt or len(nt) < 3:
             return False
-        na = self._norm(author) if author else ""
         if na and f"{na}::{nt}" in self._norm_titles:
             return True
         if not na and nt in self._norm_titles:
@@ -616,6 +672,78 @@ def sanitize_path_component(raw: str) -> str:
     return s[:150] or "Untitled"
 
 
+_SERIES_SUFFIX_WORDS_RE = re.compile(
+    r"\b(?:series|trilogy|saga|cycle|sequence|chronicles|quartet|duology|books?)\s*$",
+    re.I,
+)
+_COLLECTION_TITLE_RE = re.compile(
+    r"\b(?:books?|vols?|volumes?|parts?)\s*\d+\s*(?:to|[-–—])\s*\d+\b"
+    r"|\b(?:omnibus|complete\s+series|complete\s+trilogy|box\s*set|collection)\b",
+    re.I,
+)
+_TRAILING_BRACKET_NARRATOR_RE = re.compile(
+    r"(\(\d{4}(?:/\d{4})?\))\s*\[([^\[\]\d][^\[\]]{2,48})\]\s*$"
+)
+_TRAILING_SERIES_IN_TITLE_RE = re.compile(
+    r"^(.+?)\s+-\s+([A-Za-z][A-Za-z0-9 '\-&]{1,42}?)\s+(?:Book\s+|Vol\.?\s*|#)?(\d+(?:\.\d+)?)\s*$",
+    re.I,
+)
+
+
+def normalize_author_key(name: str) -> str:
+    s = html_mod.unescape(str(name or "")).lower()
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    return s
+
+
+def author_matches(candidate_author: str, target_author: str) -> bool:
+    tk = normalize_author_key(target_author)
+    if not tk or not candidate_author:
+        return False
+    # Reject malformed chat-thread pseudo-authors (> 7 tokens without comma/& separators)
+    raw = str(candidate_author).strip()
+    segments = re.split(r"\s*(?:,|&|/|\band\b|\bwith\b)\s*", raw, flags=re.I)
+    for seg in segments:
+        sk = normalize_author_key(seg)
+        if not sk or len(sk.split()) > 6:
+            continue
+        if sk == tk:
+            return True
+    ck = normalize_author_key(raw)
+    return len(ck.split()) <= 6 and ck == tk
+
+
+def normalize_series_key(name: str) -> str:
+    s = html_mod.unescape(str(name or "")).lower().strip()
+    s = re.sub(r"^(?:the|a|an)\s+", "", s)
+    s = _SERIES_SUFFIX_WORDS_RE.sub("", s).strip()
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    return s
+
+
+def series_matches(candidate_series: str, target_series: str) -> bool:
+    cs = normalize_series_key(candidate_series)
+    ts = normalize_series_key(target_series)
+    if not cs or not ts:
+        return False
+    return cs == ts
+
+
+def is_collection_release(title: str, raw_title: str = "", series_num: str = "") -> bool:
+    if "-" in str(series_num or "") and re.match(r"^\d+-\d+$", str(series_num)):
+        return True
+    combined = f"{title} {raw_title}"
+    return bool(_COLLECTION_TITLE_RE.search(combined))
+
+
+def parse_series_num_float(num_str: str) -> float:
+    s = str(num_str or "").strip()
+    if not s:
+        return 9999.0
+    m = re.match(r"^(\d+(?:\.\d+)?)", s)
+    return float(m.group(1)) if m else 9999.0
+
+
 def parse_abook_subject(raw_title: str) -> dict[str, Any]:
     s = html_mod.unescape(str(raw_title or "")).replace("\ufeff", "").strip()
     lead: list[str] = []
@@ -624,25 +752,52 @@ def parse_abook_subject(raw_title: str) -> dict[str, Any]:
         lead = [m.strip() for m in re.findall(r"\[([^\]]+)\]", lm.group(0))]
         s = s[lm.end():].strip()
 
+    # Strip legacy SMF "SPOTTED - " or "Spot : " prefix after [SPOT]
+    s = re.sub(r"^(?:spotted|spot)\s*[-:]+\s*", "", s, flags=re.I).strip()
+
     brace_narrator = ""
     bm = TRAILING_BRACE_RE.search(s)
     if bm:
         brace_narrator = bm.group(1).strip()
-        s = s[:bm.start()].strip()
+        s = s[:bm.start()].rstrip(" -–—\t")
 
+    # Handle "... (2000) [Peter Kenny]" trailing narrator brackets
+    bnm = _TRAILING_BRACKET_NARRATOR_RE.search(s)
+    if bnm:
+        cand_nar = bnm.group(2).strip()
+        if not re.search(r"\b(?:mp3|m4b|flac|aac|kbps|vbr|unabridged|abridged)\b", cand_nar, re.I):
+            if not brace_narrator:
+                brace_narrator = cand_nar
+            s = s[:bnm.start()] + bnm.group(1)
+
+    s = s.rstrip(" -–—\t")
     m = SUBJECT_RE.match(s)
     if not m:
-        year_m = re.search(r"[(\[](\d{4})[)\]]\s*$", s)
+        year_m = re.search(r"[(\[](\d{4})(?:/\d{4})?[)\]]\s*$", s)
         yr = year_m.group(1) if year_m else ""
-        clean_t = s[:year_m.start()].strip() if year_m else s
+        clean_t = s[:year_m.start()].rstrip(" -–—\t") if year_m else s
         if " - " in clean_t:
             a_part, t_part = clean_t.split(" - ", 1)
+            t_part = t_part.strip()
+            ser_name, ser_num = "", ""
+            # Check trailing "- Series Num" (e.g. "Inversions (1998/2013) - Culture 6")
+            tsm = _TRAILING_SERIES_IN_TITLE_RE.match(t_part)
+            if tsm:
+                t_inner = tsm.group(1).strip()
+                ym2 = re.search(r"[(\[](\d{4})(?:/\d{4})?[)\]]\s*$", t_inner)
+                if ym2 and not yr:
+                    yr = ym2.group(1)
+                    t_inner = t_inner[:ym2.start()].strip()
+                t_part = t_inner
+                ser_name = tsm.group(2).strip()
+                raw_n = tsm.group(3).strip()
+                ser_num = str(int(raw_n)) if raw_n.isdigit() else raw_n
             return {
                 "lead": lead,
                 "author": a_part.strip(),
-                "series": "",
-                "seriesNum": "",
-                "title": t_part.strip(),
+                "series": ser_name,
+                "seriesNum": ser_num,
+                "title": t_part,
                 "year": yr,
                 "narrator": brace_narrator,
             }
@@ -657,18 +812,31 @@ def parse_abook_subject(raw_title: str) -> dict[str, Any]:
         }
 
     num_raw = (m.group(3) or "").strip()
-    if num_raw.isdigit():
-        num_norm = str(int(num_raw))
-    else:
-        num_norm = num_raw
+    num_norm = str(int(num_raw)) if num_raw.isdigit() else num_raw
+    title_clean = (m.group(4) or "").rstrip(" -–—\t").strip()
+    series_clean = (m.group(2) or "").strip()
+    year_clean = (m.group(5) or "").strip()
+
+    if not series_clean:
+        tsm = _TRAILING_SERIES_IN_TITLE_RE.match(title_clean)
+        if tsm:
+            t_inner = tsm.group(1).strip()
+            ym2 = re.search(r"[(\[](\d{4})(?:/\d{4})?[)\]]\s*$", t_inner)
+            if ym2 and not year_clean:
+                year_clean = ym2.group(1)
+                t_inner = t_inner[:ym2.start()].strip()
+            title_clean = t_inner
+            series_clean = tsm.group(2).strip()
+            raw_n = tsm.group(3).strip()
+            num_norm = str(int(raw_n)) if raw_n.isdigit() else raw_n
 
     return {
         "lead": lead,
         "author": (m.group(1) or "").strip(),
-        "series": (m.group(2) or "").strip(),
+        "series": series_clean,
         "seriesNum": num_norm,
-        "title": (m.group(4) or "").strip(),
-        "year": (m.group(5) or "").strip(),
+        "title": title_clean,
+        "year": year_clean,
         "narrator": brace_narrator,
     }
 
@@ -741,7 +909,11 @@ def parse_post_metadata(title: str, content_html: str) -> dict[str, Any]:
                 mm = pat.match(line)
                 if mm:
                     val = mm.group(1).strip()
-                    if val and val.lower() not in ("n/a", "none", "-") and not val.startswith("http"):
+                    if (
+                        val
+                        and val.lower() not in ("n/a", "none", "-", "?", "??", "unknown", "tbd")
+                        and not val.startswith("http")
+                    ):
                         fields.setdefault(label, val)
                     matched_kv = True
                     break
@@ -762,8 +934,21 @@ def parse_post_metadata(title: str, content_html: str) -> dict[str, Any]:
 
     narrator = fields.get("Narrator") or parsed.get("narrator", "")
     series = parsed["series"]
+    series_num = parsed["seriesNum"]
     if not series and fields.get("Series") and fields["Series"].lower() not in ("n/a", "none"):
-        series = fields["Series"]
+        raw_ser = fields["Series"].strip()
+        sm = re.match(
+            r"^(.+?)(?:[\s,#]+(?:Book\s+|Vol\.?\s*|#)(\d+(?:\.\d+)?)|\s+#?(\d+(?:\.\d+)?))\s*$",
+            raw_ser,
+            re.I,
+        )
+        if sm:
+            series = sm.group(1).strip(" ,-")
+            if not series_num:
+                rn = (sm.group(2) or sm.group(3) or "").strip()
+                series_num = str(int(rn)) if rn.isdigit() else rn
+        else:
+            series = raw_ser
 
     description = "\n".join(desc_lines).strip()
     if not description:
@@ -779,7 +964,7 @@ def parse_post_metadata(title: str, content_html: str) -> dict[str, Any]:
         "author": author,
         "title": book_title,
         "series": series,
-        "seriesNum": parsed["seriesNum"],
+        "seriesNum": series_num,
         "year": year,
         "narrator": narrator,
         "publisher": fields.get("Publisher", ""),
@@ -788,11 +973,12 @@ def parse_post_metadata(title: str, content_html: str) -> dict[str, Any]:
         "size": fields.get("Size", ""),
         "chapters": fields.get("Chapters", ""),
         "leadTags": parsed["lead"],
+        "isCollection": is_collection_release(book_title, title, series_num),
         "cover": cover_url,
         "description": description[:1600],
         "hasLockedGate": has_locked_gate,
         "hasOpenGate": has_open_gate,
-        "inPlex": LIBRARY_INDEX.has_book(author, book_title),
+        "inPlex": LIBRARY_INDEX.has_book(author, book_title, series, series_num),
     }
 
 
@@ -1039,7 +1225,7 @@ class AbookClient:
                 "thanks": int(item.get("thanks") or 0),
                 "createdAt": str(item.get("createdAt") or ""),
                 "board": (item.get("board") or {}).get("short") or (item.get("board") or {}).get("name") or "",
-                "inPlex": LIBRARY_INDEX.has_book(author, btitle),
+                "inPlex": LIBRARY_INDEX.has_book(author, btitle, parsed["series"], parsed["seriesNum"]),
             }
 
         return {
@@ -1048,27 +1234,7 @@ class AbookClient:
             "library": LIBRARY_INDEX.stats(),
         }
 
-    def search(self, query: str, sort: str = "") -> list[dict[str, Any]]:
-        q = query.strip()
-        if not q:
-            return []
-
-        # Direct Flarum forum URL or discussion ID shortcut
-        m_url = re.search(r"/d/(\d+)", q, re.I)
-        if m_url or q.isdigit():
-            did = m_url.group(1) if m_url else q
-            detail = self.get_discussion_detail(did)
-            return [detail] if detail else []
-
-        params: dict[str, str] = {
-            "filter[q]": q,
-            "include": "firstPost,tags,user",
-            "page[limit]": "28",
-        }
-        if sort in ("-createdAt", "-commentCount", "createdAt"):
-            params["sort"] = sort
-
-        doc = self.api_request("GET", "/api/discussions?" + urllib.parse.urlencode(params))
+    def _parse_discussions_document(self, doc: dict[str, Any]) -> list[dict[str, Any]]:
         posts_by_id: dict[str, dict[str, Any]] = {}
         tags_by_id: dict[str, dict[str, Any]] = {}
         for inc in doc.get("included") or []:
@@ -1102,6 +1268,10 @@ class AbookClient:
 
             in_book_board = bool(tag_slugs & BOOK_POSTS_SLUGS)
             meta = parse_post_metadata(raw_title, content_html)
+            lead_upper = {t.upper() for t in meta["leadTags"]}
+            if lead_upper & {"REQ", "REQUEST", "FILLED"}:
+                continue
+
             is_release = (
                 in_book_board
                 or meta["hasLockedGate"]
@@ -1142,6 +1312,7 @@ class AbookClient:
                     "format": meta["format"],
                     "size": meta["size"],
                     "leadTags": meta["leadTags"],
+                    "isCollection": meta["isCollection"],
                     "cover": proxy_cover_url(meta["cover"]),
                     "rawCover": meta["cover"],
                     "description": meta["description"],
@@ -1150,6 +1321,341 @@ class AbookClient:
                 }
             )
         return results
+
+    def _search_pages(self, query: str, max_pages: int = 3, page_size: int = 50) -> dict[str, dict[str, Any]]:
+        by_id: dict[str, dict[str, Any]] = {}
+        q = query.strip()
+        if not q:
+            return by_id
+        for page_idx in range(max_pages):
+            params = {
+                "filter[q]": q,
+                "include": "firstPost,tags",
+                "page[limit]": str(page_size),
+                "page[offset]": str(page_idx * page_size),
+            }
+            doc = self.api_request("GET", "/api/discussions?" + urllib.parse.urlencode(params))
+            raw_data = doc.get("data") or []
+            for item in self._parse_discussions_document(doc):
+                by_id[item["id"]] = item
+            if len(raw_data) < page_size:
+                break
+        return by_id
+
+    def _merge_related_releases(
+        self,
+        by_id: dict[str, dict[str, Any]],
+        seed_id: str,
+        want_kind: str = "",
+    ) -> set[str]:
+        """Merge Flarum forum /related-releases items and return discussion IDs tagged with want_kind."""
+        matched_kind_ids: set[str] = set()
+        sid = str(seed_id or "").strip()
+        if not sid.isdigit():
+            return matched_kind_ids
+        if sid not in by_id:
+            try:
+                seed_detail = self.get_discussion_detail(sid)
+                seed_detail.pop("contentHtml", None)
+                by_id[sid] = seed_detail
+            except Exception:
+                pass
+        try:
+            rel = self.api_request("GET", f"/api/abook/discussions/{sid}/related-releases")
+            for grp in rel.get("groups") or []:
+                gkind = str(grp.get("kind") or "")
+                gname = str(grp.get("name") or "")
+                for it in grp.get("items") or []:
+                    iid = str(it.get("id") or "").strip()
+                    if not iid:
+                        continue
+                    if want_kind and gkind == want_kind:
+                        matched_kind_ids.add(iid)
+                    if iid in by_id:
+                        existing = by_id[iid]
+                        if gkind == "series" and gname and not existing.get("series"):
+                            existing["series"] = gname
+                        if it.get("seriesNumber") and not existing.get("seriesNum"):
+                            sn = str(it["seriesNumber"]).strip()
+                            existing["seriesNum"] = str(int(sn)) if sn.isdigit() else sn
+                        continue
+                    raw_t = str(it.get("title") or "")
+                    parsed_t = parse_abook_subject(
+                        f"{it.get('author') or ''} - {raw_t}".strip(" -")
+                    )
+                    auth = str(it.get("author") or parsed_t["author"] or "")
+                    btitle = parsed_t["title"] or raw_t
+                    snum_raw = str(it.get("seriesNumber") or parsed_t["seriesNum"] or "").strip()
+                    snum = str(int(snum_raw)) if snum_raw.isdigit() else snum_raw
+                    ser = gname if gkind == "series" else parsed_t["series"]
+                    cov = str(it.get("cover") or "")
+                    by_id[iid] = {
+                        "id": iid,
+                        "slug": str(it.get("slug") or iid),
+                        "rawTitle": f"{auth} - {raw_t}".strip(" -"),
+                        "createdAt": "",
+                        "board": "",
+                        "thanks": 0,
+                        "author": auth,
+                        "title": btitle,
+                        "series": ser,
+                        "seriesNum": snum,
+                        "year": parsed_t["year"],
+                        "narrator": parsed_t["narrator"],
+                        "publisher": "",
+                        "duration": "",
+                        "format": "",
+                        "size": "",
+                        "leadTags": [],
+                        "isCollection": is_collection_release(btitle, raw_t, snum),
+                        "cover": proxy_cover_url(cov),
+                        "rawCover": cov,
+                        "description": "",
+                        "unlocked": False,
+                        "inPlex": LIBRARY_INDEX.has_book(auth, btitle, ser, snum),
+                    }
+        except Exception as exc:
+            print(f"[ABOOK WARN] related-releases({sid}): {exc}", file=sys.stderr)
+        return matched_kind_ids
+
+    @staticmethod
+    def _edition_score(item: dict[str, Any]) -> float:
+        leads = {str(t).upper() for t in (item.get("leadTags") or [])}
+        is_spot = "SPOT" in leads
+        score = 0.0 if is_spot else 10000.0
+        score += min(int(item.get("thanks") or 0), 4000) * 5.0
+        if item.get("cover"):
+            score += 600.0
+        if item.get("narrator"):
+            score += 250.0
+        if item.get("format") or item.get("duration"):
+            score += 200.0
+        try:
+            score += int(item.get("id") or 0) / 100000.0
+        except ValueError:
+            pass
+        return score
+
+    @classmethod
+    def _group_editions(
+        cls,
+        items: list[dict[str, Any]],
+        prefer_series_slot: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        collections: list[dict[str, Any]] = []
+
+        for it in items:
+            if it.get("isCollection"):
+                collections.append(it)
+                continue
+            skey = normalize_series_key(it.get("series") or "")
+            snum = str(it.get("seriesNum") or "").strip()
+            tkey = re.sub(
+                r"\b(?:\d{4}\s*version|unabridged|abridged|repost)\b",
+                "",
+                str(it.get("title") or "").lower(),
+                flags=re.I,
+            )
+            tkey = re.sub(r"[^a-z0-9]+", " ", tkey).strip()
+            if prefer_series_slot and snum:
+                slot = f"num::{snum}"
+            elif skey and snum:
+                slot = f"ser::{skey}::{snum}"
+            else:
+                slot = f"title::{tkey or it.get('id')}"
+            buckets.setdefault(slot, []).append(it)
+
+        grouped: list[dict[str, Any]] = []
+        for editions in buckets.values():
+            ranked = sorted(editions, key=cls._edition_score, reverse=True)
+            primary = dict(ranked[0])
+            any_in_plex = any(bool(e.get("inPlex")) for e in ranked)
+            primary["inPlex"] = any_in_plex
+            # Backfill missing year/series/cover from alternate editions if primary lacked one
+            for alt in ranked[1:]:
+                for field in ("year", "cover", "rawCover", "series", "seriesNum", "author"):
+                    if not primary.get(field) and alt.get(field):
+                        primary[field] = alt[field]
+            primary["alternates"] = [
+                {
+                    "id": e["id"],
+                    "title": e["title"],
+                    "rawTitle": e["rawTitle"],
+                    "year": e.get("year", ""),
+                    "narrator": e.get("narrator", ""),
+                    "format": e.get("format", ""),
+                    "size": e.get("size", ""),
+                    "duration": e.get("duration", ""),
+                    "thanks": e.get("thanks", 0),
+                    "cover": e.get("cover", ""),
+                    "inPlex": e.get("inPlex", False),
+                }
+                for e in ranked[1:]
+            ]
+            grouped.append(primary)
+
+        collections.sort(key=cls._edition_score, reverse=True)
+        return grouped, collections
+
+    def get_series_catalogue(
+        self,
+        series_name: str,
+        author_name: str = "",
+        seed_id: str = "",
+    ) -> dict[str, Any]:
+        sname = series_name.strip()
+        aname = author_name.strip()
+        if not sname:
+            raise RuntimeError("Missing series name.")
+
+        by_id: dict[str, dict[str, Any]] = {}
+        if aname:
+            by_id.update(self._search_pages(f"{aname} {sname}", max_pages=2))
+            by_id.update(self._search_pages(aname, max_pages=2))
+        else:
+            by_id.update(self._search_pages(sname, max_pages=3))
+
+        rel_series_ids = self._merge_related_releases(by_id, seed_id, want_kind="series")
+        short_ambiguous_name = len(normalize_series_key(sname)) <= 9
+
+        matched: list[dict[str, Any]] = []
+        for iid, it in by_id.items():
+            in_rel = iid in rel_series_ids
+            ser_ok = in_rel or series_matches(it.get("series") or "", sname)
+            if not ser_ok:
+                continue
+            if aname and short_ambiguous_name and it.get("author") and not in_rel:
+                if not author_matches(it["author"], aname):
+                    continue
+            if not it.get("series"):
+                it["series"] = sname
+            it["inPlex"] = LIBRARY_INDEX.has_book(
+                it.get("author", ""),
+                it.get("title", ""),
+                it.get("series", ""),
+                it.get("seriesNum", ""),
+            )
+            matched.append(it)
+
+        grouped, collections = self._group_editions(matched, prefer_series_slot=True)
+        grouped.sort(
+            key=lambda b: (
+                parse_series_num_float(b.get("seriesNum") or ""),
+                b.get("year") or "9999",
+                str(b.get("title") or "").lower(),
+            )
+        )
+
+        canon_author = aname
+        if not canon_author and grouped:
+            canon_author = grouped[0].get("author") or ""
+        in_plex_cnt = sum(1 for b in grouped if b.get("inPlex"))
+        return {
+            "series": sname,
+            "author": canon_author,
+            "books": grouped,
+            "collections": collections,
+            "totalBooks": len(grouped),
+            "inPlexCount": in_plex_cnt,
+            "missingCount": max(0, len(grouped) - in_plex_cnt),
+        }
+
+    def get_author_catalogue(self, author_name: str, seed_id: str = "") -> dict[str, Any]:
+        aname = author_name.strip()
+        if not aname:
+            raise RuntimeError("Missing author name.")
+
+        by_id = self._search_pages(aname, max_pages=3)
+        self._merge_related_releases(by_id, seed_id)
+
+        matched: list[dict[str, Any]] = []
+        for it in by_id.values():
+            if not author_matches(it.get("author") or "", aname):
+                continue
+            it["inPlex"] = LIBRARY_INDEX.has_book(
+                it.get("author", ""),
+                it.get("title", ""),
+                it.get("series", ""),
+                it.get("seriesNum", ""),
+            )
+            matched.append(it)
+
+        grouped, collections = self._group_editions(matched, prefer_series_slot=False)
+
+        # Build distinct Series summary chips for this author
+        series_buckets: dict[str, dict[str, Any]] = {}
+        for b in grouped:
+            raw_s = (b.get("series") or "").strip()
+            sk = normalize_series_key(raw_s)
+            if not sk:
+                continue
+            entry = series_buckets.setdefault(
+                sk,
+                {
+                    "name": re.sub(r"\s+Series$", "", raw_s, flags=re.I).strip() or raw_s,
+                    "count": 0,
+                    "inPlexCount": 0,
+                    "sampleId": b["id"],
+                },
+            )
+            # Prefer shorter clean canonical display name (e.g. "Culture" over "Culture Series")
+            cand_disp = re.sub(r"\s+Series$", "", raw_s, flags=re.I).strip() or raw_s
+            if len(cand_disp) < len(entry["name"]):
+                entry["name"] = cand_disp
+            entry["count"] += 1
+            if b.get("inPlex"):
+                entry["inPlexCount"] += 1
+
+        series_list = sorted(
+            series_buckets.values(),
+            key=lambda x: (-x["count"], x["name"].lower()),
+        )
+
+        grouped.sort(
+            key=lambda b: (
+                0 if normalize_series_key(b.get("series") or "") else 1,
+                normalize_series_key(b.get("series") or ""),
+                parse_series_num_float(b.get("seriesNum") or ""),
+                b.get("year") or "9999",
+                str(b.get("title") or "").lower(),
+            )
+        )
+
+        in_plex_cnt = sum(1 for b in grouped if b.get("inPlex"))
+        return {
+            "author": aname,
+            "seriesList": series_list,
+            "books": grouped,
+            "collections": collections,
+            "totalBooks": len(grouped),
+            "inPlexCount": in_plex_cnt,
+            "missingCount": max(0, len(grouped) - in_plex_cnt),
+        }
+
+    def search(self, query: str, sort: str = "") -> list[dict[str, Any]]:
+        q = query.strip()
+        if not q:
+            return []
+
+        # Direct Flarum forum URL or discussion ID shortcut
+        m_url = re.search(r"/d/(\d+)", q, re.I)
+        if m_url or q.isdigit():
+            did = m_url.group(1) if m_url else q
+            detail = self.get_discussion_detail(did)
+            detail.pop("contentHtml", None)
+            return [detail] if detail else []
+
+        params: dict[str, str] = {
+            "filter[q]": q,
+            "include": "firstPost,tags,user",
+            "page[limit]": "32",
+        }
+        if sort in ("-createdAt", "-commentCount", "createdAt"):
+            params["sort"] = sort
+
+        doc = self.api_request("GET", "/api/discussions?" + urllib.parse.urlencode(params))
+        return self._parse_discussions_document(doc)
 
     def get_discussion_detail(self, discussion_id: str) -> dict[str, Any]:
         doc = self.api_request("GET", f"/api/discussions/{urllib.parse.quote(str(discussion_id))}")
@@ -1892,10 +2398,15 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
 # ---------------------------------------------------------------------------
 
 class JobManager:
+    ACTIVE_STATES = ("queued", "unlocking", "resolving_nzb", "downloading", "importing")
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self.jobs: dict[str, dict[str, Any]] = {}
+        self._work_queue: queue.Queue[str] = queue.Queue()
         self._load()
+        self._worker = threading.Thread(target=self._unlock_worker_loop, daemon=True)
+        self._worker.start()
 
     def _load(self) -> None:
         if JOBS_FILE.exists():
@@ -1941,17 +2452,20 @@ class JobManager:
             self.jobs[job_id]["updatedAt"] = dt.datetime.now(dt.timezone.utc).isoformat()
             self._save()
 
-    def enqueue(self, discussion_id: str, requested_by: str) -> dict[str, Any]:
+    def enqueue(
+        self,
+        discussion_id: str,
+        requested_by: str,
+        meta_hint: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         did = str(discussion_id).strip()
+        hint = meta_hint or {}
         with self._lock:
             for existing in self.jobs.values():
-                if (
-                    str(existing.get("discussionId")) == did
-                    and existing.get("state") in ("unlocking", "resolving_nzb", "downloading", "importing")
-                ):
+                if str(existing.get("discussionId")) == did and existing.get("state") in self.ACTIVE_STATES:
                     return self.public_view(existing)
 
-            job_id = f"job-{int(time.time())}-{secrets.token_hex(3)}"
+            job_id = f"job-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
             now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
             job = {
                 "jobId": job_id,
@@ -1960,15 +2474,15 @@ class JobManager:
                 "createdTs": time.time(),
                 "createdAt": now_iso,
                 "updatedAt": now_iso,
-                "state": "unlocking",
-                "stageLabel": "Unlocking release on Flarum forum…",
-                "progress": 5,
-                "title": f"Release #{did}",
-                "author": "",
-                "series": "",
-                "seriesNum": "",
-                "year": "",
-                "cover": "",
+                "state": "queued",
+                "stageLabel": "Queued for Flarum forum unlock…",
+                "progress": 4,
+                "title": str(hint.get("title") or f"Release #{did}"),
+                "author": str(hint.get("author") or ""),
+                "series": str(hint.get("series") or ""),
+                "seriesNum": str(hint.get("seriesNum") or ""),
+                "year": str(hint.get("year") or ""),
+                "cover": str(hint.get("cover") or ""),
                 "rawCover": "",
                 "nzbSource": "",
                 "sabNzoId": "",
@@ -1981,9 +2495,42 @@ class JobManager:
             self.jobs[job_id] = job
             self._save()
 
-        t = threading.Thread(target=self._run_unlock_and_submit, args=(job_id,), daemon=True)
-        t.start()
+        self._work_queue.put(job_id)
         return self.public_view(job)
+
+    def enqueue_batch(
+        self,
+        items: list[dict[str, Any]],
+        requested_by: str,
+    ) -> list[dict[str, Any]]:
+        enqueued: list[dict[str, Any]] = []
+        for item in items[:50]:
+            did = str(item.get("discussionId") or item.get("id") or "").strip()
+            if not did.isdigit():
+                continue
+            enqueued.append(self.enqueue(did, requested_by=requested_by, meta_hint=item))
+        return enqueued
+
+    def _unlock_worker_loop(self) -> None:
+        last_unlock_ts = 0.0
+        while True:
+            job_id = self._work_queue.get()
+            try:
+                elapsed = time.time() - last_unlock_ts
+                if elapsed < 1.6:
+                    time.sleep(1.6 - elapsed)
+                self.update(
+                    job_id,
+                    state="unlocking",
+                    stageLabel="Unlocking release on Flarum forum…",
+                    progress=8,
+                )
+                self._run_unlock_and_submit(job_id)
+                last_unlock_ts = time.time()
+            except Exception as exc:
+                self.update(job_id, state="failed", stageLabel="Worker error", error=str(exc))
+            finally:
+                self._work_queue.task_done()
 
     def _run_unlock_and_submit(self, job_id: str) -> None:
         try:
@@ -2171,7 +2718,7 @@ def _is_public_hostname(hostname: str) -> bool:
 # ---------------------------------------------------------------------------
 
 class BooksAPIHandler(BaseHTTPRequestHandler):
-    server_version = "PlexAudiobookBridge/1.0"
+    server_version = "PlexAudiobookBridge/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
@@ -2295,6 +2842,17 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
                 sort = (qs.get("sort") or [""])[0]
                 items = ABOOK.search(q, sort=sort)
                 self._send_json(200, {"items": items, "query": q})
+            elif path == "/api/author":
+                name = (qs.get("name") or [""])[0]
+                seed = (qs.get("seed") or [""])[0]
+                data = ABOOK.get_author_catalogue(name, seed_id=seed)
+                self._send_json(200, data)
+            elif path == "/api/series":
+                name = (qs.get("name") or [""])[0]
+                author = (qs.get("author") or [""])[0]
+                seed = (qs.get("seed") or [""])[0]
+                data = ABOOK.get_series_catalogue(name, author_name=author, seed_id=seed)
+                self._send_json(200, data)
             elif path.startswith("/api/book/"):
                 did = path.split("/api/book/", 1)[1].strip("/")
                 detail = ABOOK.get_discussion_detail(did)
@@ -2374,8 +2932,25 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
                 if not did.isdigit():
                     self._send_json(400, {"error": "Provide a valid Flarum forum release ID or URL."})
                     return
-                job = JOBS.enqueue(did, requested_by=str(user.get("username") or "plex"))
+                job = JOBS.enqueue(
+                    did,
+                    requested_by=str(user.get("username") or "plex"),
+                    meta_hint=body.get("meta") if isinstance(body.get("meta"), dict) else body,
+                )
                 self._send_json(200, {"job": job})
+                return
+
+            if path == "/api/download/batch":
+                body = self._read_json_body()
+                raw_items = body.get("items")
+                if not isinstance(raw_items, list) or not raw_items:
+                    self._send_json(400, {"error": "Provide a non-empty items array."})
+                    return
+                jobs = JOBS.enqueue_batch(
+                    [x for x in raw_items if isinstance(x, dict)],
+                    requested_by=str(user.get("username") or "plex"),
+                )
+                self._send_json(200, {"jobs": jobs, "count": len(jobs)})
                 return
 
             self._send_json(404, {"error": "Endpoint not found."})

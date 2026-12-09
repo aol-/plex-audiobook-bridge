@@ -362,7 +362,13 @@
       display: flex; align-items: center; justify-content: center; flex-shrink: 0;
       position: relative;
     }
-    .book-cover-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .book-cover-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.18s ease; }
+    [data-zoom-cover] { cursor: zoom-in; }
+    .book-cover-wrap[data-zoom-cover]:hover { border-color: var(--cyan); box-shadow: 0 0 14px rgba(0, 240, 255, 0.25); }
+    .book-cover-wrap[data-zoom-cover]:hover img { transform: scale(1.04); }
+    .vault-thumb[data-zoom-cover]:hover,
+    .job-thumb[data-zoom-cover]:hover,
+    .modal-cover[data-zoom-cover]:hover { border-color: var(--cyan); box-shadow: 0 0 12px rgba(0, 240, 255, 0.28); }
     .series-num-ribbon {
       position: absolute; top: 5px; left: 5px;
       background: rgba(4, 8, 18, 0.88); border: 1px solid rgba(255, 183, 0, 0.55);
@@ -435,6 +441,83 @@
     .empty-state {
       border: 1px dashed var(--border); border-radius: 10px; padding: 38px 20px;
       text-align: center; color: var(--muted); font-size: 0.82rem;
+    }
+
+    /* Floating Enlarged Cover Hover Loupe */
+    .cover-zoom-preview {
+      position: fixed;
+      top: 0;
+      left: 0;
+      z-index: 2500;
+      pointer-events: none;
+      opacity: 0;
+      visibility: hidden;
+      transform: scale(0.96);
+      transition: opacity 0.13s ease-out, transform 0.13s ease-out, visibility 0.13s;
+      background: rgba(5, 11, 22, 0.96);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      padding: 10px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.88), 0 0 28px rgba(0, 240, 255, 0.20);
+      backdrop-filter: blur(14px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+      max-width: min(384px, 48vw);
+    }
+    .cover-zoom-preview.visible {
+      opacity: 1;
+      visibility: visible;
+      transform: scale(1);
+    }
+    .cover-zoom-preview img {
+      display: block;
+      width: auto;
+      height: auto;
+      min-width: 220px;
+      max-width: min(360px, 45vw);
+      max-height: min(520px, 74vh);
+      object-fit: contain;
+      border-radius: 6px;
+      border: 1px solid rgba(120, 170, 235, 0.24);
+      background: #070d19;
+    }
+    .cover-zoom-caption {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.68rem;
+      color: var(--text-soft);
+      padding: 0 2px;
+    }
+    .cover-zoom-title {
+      font-family: var(--font-sans);
+      font-weight: 700;
+      color: #fff;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cover-zoom-tag {
+      flex-shrink: 0;
+      font-size: 0.60rem;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      color: var(--green);
+      border: 1px solid rgba(0, 255, 102, 0.45);
+      background: rgba(0, 255, 102, 0.11);
+    }
+    .cover-zoom-tag.ab {
+      color: var(--cyan);
+      border-color: rgba(0, 240, 255, 0.40);
+      background: rgba(0, 240, 255, 0.09);
+    }
+    @media (hover: none), (max-width: 640px) {
+      .cover-zoom-preview { display: none !important; }
     }
 
     @media (max-width: 600px) {
@@ -536,6 +619,15 @@
   <!-- Book Details Modal -->
   <div id="detail-modal" class="modal-backdrop" onclick="if(event.target===this) closeModal()">
     <div class="modal-box" id="detail-modal-body"></div>
+  </div>
+
+  <!-- Floating Hover Cover Zoom Preview -->
+  <div id="cover-zoom-preview" class="cover-zoom-preview" aria-hidden="true">
+    <img id="cover-zoom-img" src="" alt="" referrerpolicy="no-referrer">
+    <div class="cover-zoom-caption">
+      <span id="cover-zoom-title" class="cover-zoom-title"></span>
+      <span id="cover-zoom-tag" class="cover-zoom-tag"></span>
+    </div>
   </div>
 
   <script>
@@ -847,6 +939,7 @@
     }
 
     async function switchTab(tab, renderNow = true) {
+      hideCoverZoom();
       state.tab = tab;
       document.querySelectorAll('.tab-btn').forEach(b => {
         b.classList.toggle('active', b.dataset.tab === tab);
@@ -930,6 +1023,7 @@
     }
 
     function toggleCoverMode() {
+      hideCoverZoom();
       state.coverMode = state.coverMode === 'first' ? 'audiobook' : 'first';
       try { localStorage.setItem('plex_bridge_cover_mode', state.coverMode); } catch (e) {}
       syncCoverModeBtn();
@@ -1059,9 +1153,13 @@
         `;
       }
 
+      const zoomAttrs = cov.url
+        ? ` data-zoom-cover="1" data-zoom-title="${esc(b.title || b.rawTitle || '')}" data-zoom-tag="${esc(cov.isFirstEd ? (cov.source || '1st Edition') : 'Audiobook Cover')}" data-zoom-fe="${cov.isFirstEd ? '1' : '0'}"`
+        : '';
+
       return `
         <article class="book-card">
-          <div class="book-cover-wrap">${coverHtml}</div>
+          <div class="book-cover-wrap"${zoomAttrs}>${coverHtml}</div>
           <div class="book-body">
             <div>
               <div class="book-title" title="${esc(b.rawTitle || b.title)}">${esc(b.title || b.rawTitle)}</div>
@@ -1266,7 +1364,7 @@
         ? `<div class="vault-grid">${filtered.map(x => {
             const cov = chooseDisplayCover(x);
             const thumbHtml = cov.url
-              ? `<img class="vault-thumb" src="${esc(cov.url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
+              ? `<img class="vault-thumb" data-zoom-cover="1" data-zoom-title="${esc(x.title || x.folder)}" data-zoom-tag="${esc(cov.isFirstEd ? (cov.source || '1st Edition') : 'Audiobook Cover')}" data-zoom-fe="${cov.isFirstEd ? '1' : '0'}" src="${esc(cov.url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
               : `<div class="vault-thumb"></div>`;
             return `
               <div class="vault-item">
@@ -1349,7 +1447,7 @@
         const stageTxt = isErr ? `${j.stageLabel}: ${j.error}` : j.stageLabel;
         const jcov = chooseDisplayCover(j);
         const thumb = jcov.url
-          ? `<img class="job-thumb" src="${esc(jcov.url)}" alt="" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
+          ? `<img class="job-thumb" data-zoom-cover="1" data-zoom-title="${esc(j.title || '')}" data-zoom-tag="${esc(jcov.isFirstEd ? (jcov.source || '1st Edition') : 'Audiobook Cover')}" data-zoom-fe="${jcov.isFirstEd ? '1' : '0'}" src="${esc(jcov.url)}" alt="" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
           : `<div class="job-thumb"></div>`;
         const metaBits = [];
         if (j.nzbSource) metaBits.push(`<span class="pill">${esc(j.nzbSource)}</span>`);
@@ -1459,7 +1557,7 @@
         const hasBothCovers = Boolean(b.firstEditionCover && b.audiobookCover && b.firstEditionCover !== b.audiobookCover);
         const modalCoverSwitch = hasBothCovers
           ? `<div style="display:flex;flex-direction:column;gap:5px;margin-top:7px;">
-               <button type="button" class="btn btn-ghost btn-sm" style="font-size:0.64rem;padding:4px 6px;" onclick="const img=document.getElementById('modal-cover-img');const isFe=img.dataset.showing==='fe';img.src=isFe?img.dataset.ab:img.dataset.fe;img.dataset.showing=isFe?'ab':'fe';this.textContent=isFe?'SHOW 1ST EDITION':'SHOW AUDIOBOOK';">
+               <button type="button" class="btn btn-ghost btn-sm" style="font-size:0.64rem;padding:4px 6px;" onclick="const img=document.getElementById('modal-cover-img');const isFe=img.dataset.showing==='fe';img.src=isFe?img.dataset.ab:img.dataset.fe;img.dataset.showing=isFe?'ab':'fe';img.dataset.zoomFe=isFe?'0':'1';img.dataset.zoomTag=isFe?'Audiobook Cover':(img.dataset.feSource||'1st Edition');this.textContent=isFe?'SHOW 1ST EDITION':'SHOW AUDIOBOOK';">
                  ${cov.isFirstEd ? 'SHOW AUDIOBOOK' : 'SHOW 1ST EDITION'}
                </button>
              </div>`
@@ -1468,7 +1566,7 @@
         body.innerHTML = `
           <div class="modal-top">
             <div>
-              ${cov.url ? `<img id="modal-cover-img" class="modal-cover" src="${esc(cov.url)}" data-fe="${esc(b.firstEditionCover || '')}" data-ab="${esc(b.audiobookCover || '')}" data-showing="${cov.isFirstEd ? 'fe' : 'ab'}" alt="" referrerpolicy="no-referrer">` : `<div class="modal-cover"></div>`}
+              ${cov.url ? `<img id="modal-cover-img" class="modal-cover" data-zoom-cover="1" data-zoom-title="${esc(b.title || b.rawTitle || '')}" data-zoom-tag="${esc(cov.isFirstEd ? (cov.source || '1st Edition') : 'Audiobook Cover')}" data-zoom-fe="${cov.isFirstEd ? '1' : '0'}" data-fe-source="${esc(b.firstEditionSource || '1st Edition')}" src="${esc(cov.url)}" data-fe="${esc(b.firstEditionCover || '')}" data-ab="${esc(b.audiobookCover || '')}" data-showing="${cov.isFirstEd ? 'fe' : 'ab'}" alt="" referrerpolicy="no-referrer">` : `<div class="modal-cover"></div>`}
               ${modalCoverSwitch}
             </div>
             <div>
@@ -1493,8 +1591,99 @@
     }
 
     function closeModal() {
+      hideCoverZoom();
       document.getElementById('detail-modal').classList.remove('open');
     }
+
+    // Delegated Hover Enlarged Cover Preview (cards, Plex Vault, pipeline queue, and details modal)
+    let activeZoomAnchor = null;
+
+    function positionCoverZoom(anchor) {
+      const pop = document.getElementById('cover-zoom-preview');
+      if (!pop || !anchor || !anchor.isConnected) return;
+      const rect = anchor.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        hideCoverZoom();
+        return;
+      }
+      const popW = pop.offsetWidth || 320;
+      const popH = pop.offsetHeight || 440;
+      const gap = 16;
+      const margin = 12;
+
+      let left = rect.right + gap;
+      if (left + popW > window.innerWidth - margin) {
+        const leftAlt = rect.left - popW - gap;
+        left = leftAlt >= margin
+          ? leftAlt
+          : Math.max(margin, Math.min(window.innerWidth - popW - margin, left));
+      }
+
+      let top = rect.top + (rect.height / 2) - (popH / 2);
+      top = Math.max(margin, Math.min(window.innerHeight - popH - margin, top));
+
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    }
+
+    function showCoverZoom(anchor) {
+      const imgEl = anchor.tagName === 'IMG' ? anchor : anchor.querySelector('img');
+      const src = imgEl?.getAttribute('src') || imgEl?.currentSrc || '';
+      if (!imgEl || !src || imgEl.style.visibility === 'hidden') {
+        hideCoverZoom();
+        return;
+      }
+      const pop = document.getElementById('cover-zoom-preview');
+      const zImg = document.getElementById('cover-zoom-img');
+      const zTitle = document.getElementById('cover-zoom-title');
+      const zTag = document.getElementById('cover-zoom-tag');
+      if (!pop || !zImg) return;
+
+      activeZoomAnchor = anchor;
+      if (zImg.getAttribute('src') !== src) {
+        zImg.setAttribute('src', src);
+      }
+      zTitle.textContent = anchor.dataset.zoomTitle || '';
+      const tagTxt = anchor.dataset.zoomTag || '';
+      zTag.textContent = tagTxt;
+      zTag.style.display = tagTxt ? 'inline-block' : 'none';
+      zTag.className = anchor.dataset.zoomFe === '1' ? 'cover-zoom-tag' : 'cover-zoom-tag ab';
+
+      pop.classList.add('visible');
+      positionCoverZoom(anchor);
+    }
+
+    function hideCoverZoom() {
+      activeZoomAnchor = null;
+      const pop = document.getElementById('cover-zoom-preview');
+      if (pop) pop.classList.remove('visible');
+    }
+
+    document.getElementById('cover-zoom-img')?.addEventListener('load', () => {
+      if (activeZoomAnchor) positionCoverZoom(activeZoomAnchor);
+    });
+
+    document.addEventListener('mouseover', (e) => {
+      const anchor = e.target.closest?.('[data-zoom-cover]');
+      if (!anchor) return;
+      showCoverZoom(anchor);
+    });
+
+    document.addEventListener('mouseout', (e) => {
+      if (!activeZoomAnchor) return;
+      const leaving = e.target.closest?.('[data-zoom-cover]');
+      if (!leaving || leaving !== activeZoomAnchor) return;
+      const related = e.relatedTarget;
+      if (related && leaving.contains(related)) return;
+      hideCoverZoom();
+    });
+
+    window.addEventListener('scroll', () => {
+      if (activeZoomAnchor) hideCoverZoom();
+    }, { passive: true });
+    window.addEventListener('resize', () => {
+      if (activeZoomAnchor) positionCoverZoom(activeZoomAnchor);
+    });
 
     // Delegated click handler for all Author links and Series chips across cards, jobs, vault, and modals
     document.addEventListener('click', (e) => {

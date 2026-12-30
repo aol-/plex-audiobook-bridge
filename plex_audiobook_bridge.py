@@ -37,6 +37,7 @@ import hmac
 import html as html_mod
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -44,6 +45,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -53,11 +55,15 @@ import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
+
+VERSION = "1.4.0"
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
 
 
 def load_dotenv_file(path: Path) -> None:
@@ -88,7 +94,31 @@ FIRST_ED_CACHE_FILE = DATA_DIR / "first_edition_covers.json"
 SECRET_FILE = DATA_DIR / "session_secret"
 CLIENT_ID_FILE = DATA_DIR / "plex_client_id"
 
-PORT = int(os.environ.get("PORT", "8903"))
+def _env_int(name: str, default: int, min_val: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= min_val else default
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, min_val: float = 0.5) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if not math.isfinite(val) or val < min_val:
+            return default
+        return val
+    except ValueError:
+        return default
+
+
+PORT = _env_int("PORT", 8903, min_val=1)
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
 
 ABOOK_BASE_URL = (os.environ.get("FORUM_BASE_URL") or os.environ.get("ABOOK_BASE_URL") or "").rstrip("/")
@@ -124,13 +154,24 @@ SAB_PATH_MAPPINGS = [
     (os.environ.get("SAB_CONTAINER_DOWNLOADS_PREFIX", "/Downloads/"), os.environ.get("SAB_HOST_DOWNLOADS_DIR", "/downloads").rstrip("/") + "/"),
 ]
 
-NNTP_GROUPS = [
+DEFAULT_NNTP_GROUPS = [
     "alt.binaries.mp3.abooks",
     "alt.binaries.mp3.audiobooks",
     "alt.binaries.audiobooks",
     "alt.binaries.sounds.mp3.audiobooks",
     "alt.binaries.sound.audiobooks",
 ]
+
+
+def _parse_nntp_groups(raw: str) -> list[str]:
+    groups = [g.strip() for g in (raw or "").split(",") if g.strip()]
+    return groups or list(DEFAULT_NNTP_GROUPS)
+
+
+NNTP_GROUPS = _parse_nntp_groups(os.environ.get("NNTP_GROUPS", ""))
+HTTP_TIMEOUT_SECONDS = _env_float("HTTP_TIMEOUT_SECONDS", 12.0, min_val=2.0)
+NZB_TIER_TIMEOUT_SECONDS = _env_float("NZB_TIER_TIMEOUT_SECONDS", 25.0, min_val=3.0)
+NZB_TOTAL_TIMEOUT_SECONDS = _env_float("NZB_TOTAL_TIMEOUT_SECONDS", 90.0, min_val=5.0)
 
 AUDIO_EXTS = {".m4b", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -355,10 +396,10 @@ def _plex_headers(token: str = "") -> dict[str, str]:
     h = {
         "Accept": "application/json",
         "X-Plex-Product": PLEX_PRODUCT_NAME,
-        "X-Plex-Version": "1.0.0",
+        "X-Plex-Version": VERSION,
         "X-Plex-Client-Identifier": PLEX_CLIENT_ID,
         "X-Plex-Platform": "Web",
-        "User-Agent": "Plex-Audiobook-Bridge/1.2",
+        "User-Agent": f"Plex-Audiobook-Bridge/{VERSION}",
     }
     if token:
         h["X-Plex-Token"] = token
@@ -562,6 +603,8 @@ class LibraryIndex:
         self._norm_titles: set[str] = set()
         self._norm_series_slots: set[str] = set()
         self._author_map: dict[str, str] = {}
+        self._metadata_cache: OrderedDict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = OrderedDict()
+        self._metadata_cache_max = 512
 
     @staticmethod
     def _norm(text: str) -> str:
@@ -670,6 +713,43 @@ class LibraryIndex:
         self.refresh(False)
         cleaned = sanitize_path_component(author or "Unknown Author")
         return self._author_map.get(cleaned.lower(), cleaned)
+
+    @staticmethod
+    def _audio_dir_fingerprint(book_dir: Path) -> tuple[tuple[str, int, int], ...]:
+        fp: list[tuple[str, int, int]] = []
+        for af in _find_files_by_ext(book_dir, AUDIO_EXTS):
+            try:
+                st = af.stat()
+                rel = af.relative_to(book_dir).as_posix()
+                fp.append((rel, int(st.st_size), int(st.st_mtime_ns)))
+            except OSError:
+                continue
+        return tuple(fp)
+
+    def get_book_metadata(self, author: str, folder: str) -> dict[str, Any]:
+        safe_author = sanitize_path_component(author)
+        safe_folder = sanitize_path_component(folder)
+        book_dir = (self.root / safe_author / safe_folder).resolve()
+        try:
+            book_dir.relative_to(self.root.resolve())
+        except ValueError:
+            return {}
+        if not book_dir.is_dir():
+            return {}
+        fingerprint = self._audio_dir_fingerprint(book_dir)
+        ckey = str(book_dir)
+        with self._lock:
+            cached = self._metadata_cache.get(ckey)
+            if cached is not None and cached[0] == fingerprint:
+                self._metadata_cache.move_to_end(ckey)
+                return dict(cached[1])
+        meta = inspect_book_dir_metadata(book_dir)
+        with self._lock:
+            self._metadata_cache[ckey] = (fingerprint, dict(meta))
+            self._metadata_cache.move_to_end(ckey)
+            while len(self._metadata_cache) > self._metadata_cache_max:
+                self._metadata_cache.popitem(last=False)
+        return meta
 
     def has_book(
         self,
@@ -1362,6 +1442,7 @@ class AbookClient:
                     "duration": meta["duration"],
                     "format": meta["format"],
                     "size": meta["size"],
+                    "chapters": meta["chapters"],
                     "leadTags": meta["leadTags"],
                     "isCollection": meta["isCollection"],
                     "cover": proxy_cover_url(meta["cover"]),
@@ -1470,22 +1551,72 @@ class AbookClient:
         return matched_kind_ids
 
     @staticmethod
-    def _edition_score(item: dict[str, Any]) -> float:
+    def _edition_format_flags(item: dict[str, Any]) -> tuple[bool, bool, bool]:
+        blob = " ".join(
+            [
+                str(item.get("format") or ""),
+                str(item.get("rawTitle") or ""),
+                str(item.get("title") or ""),
+                " ".join(str(t) for t in (item.get("leadTags") or [])),
+            ]
+        ).lower()
+        is_m4b = bool(re.search(r"\bm4b\b|\bchaptered\b", blob))
+        has_std_audio = bool(re.search(r"\b(?:mp3|m4a|flac|opus|aac)\b", blob))
+        is_abridged = bool(re.search(r"\babridged\b", blob)) and not bool(re.search(r"\bunabridged\b", blob))
+        return is_m4b, has_std_audio, is_abridged
+
+    @classmethod
+    def _edition_score(cls, item: dict[str, Any]) -> float:
         leads = {str(t).upper() for t in (item.get("leadTags") or [])}
         is_spot = "SPOT" in leads
+        is_m4b, has_std_audio, is_abridged = cls._edition_format_flags(item)
         score = 0.0 if is_spot else 10000.0
-        score += min(int(item.get("thanks") or 0), 4000) * 5.0
+        score += min(max(0, int(item.get("thanks") or 0)), 4000) * 5.0
         if item.get("cover"):
             score += 600.0
+        if is_m4b:
+            score += 450.0
+        elif has_std_audio:
+            score += 120.0
         if item.get("narrator"):
             score += 250.0
-        if item.get("format") or item.get("duration"):
-            score += 200.0
+        if item.get("format"):
+            score += 120.0
+        if item.get("duration") or item.get("durationSeconds"):
+            score += 120.0
+        if item.get("chapters") or item.get("chapterCount"):
+            score += 100.0
+        if item.get("size"):
+            score += 50.0
+        blob = f"{item.get('rawTitle') or ''} {item.get('title') or ''}".lower()
+        if "unabridged" in blob:
+            score += 150.0
+        if is_abridged:
+            score -= 2500.0
         try:
             score += int(item.get("id") or 0) / 100000.0
-        except ValueError:
+        except (TypeError, ValueError):
             pass
         return score
+
+    @classmethod
+    def _edition_rank_key(cls, item: dict[str, Any]) -> tuple[float, int, int, int, int, str]:
+        """Deterministic multi-key sort tuple with stable tie-breakers for edition ranking."""
+        is_m4b, _, is_abridged = cls._edition_format_flags(item)
+        try:
+            num_id = int(item.get("id") or 0)
+        except (TypeError, ValueError):
+            num_id = 0
+        thanks = max(0, int(item.get("thanks") or 0))
+        norm_title = _norm_compare_title(str(item.get("title") or item.get("rawTitle") or ""))
+        return (
+            round(cls._edition_score(item), 6),
+            1 if is_m4b else 0,
+            0 if is_abridged else 1,
+            thanks,
+            num_id,
+            norm_title,
+        )
 
     @classmethod
     def _group_editions(
@@ -1519,13 +1650,13 @@ class AbookClient:
 
         grouped: list[dict[str, Any]] = []
         for editions in buckets.values():
-            ranked = sorted(editions, key=cls._edition_score, reverse=True)
+            ranked = sorted(editions, key=cls._edition_rank_key, reverse=True)
             primary = dict(ranked[0])
             any_in_plex = any(bool(e.get("inPlex")) for e in ranked)
             primary["inPlex"] = any_in_plex
             # Backfill missing year/series/cover from alternate editions if primary lacked one
             for alt in ranked[1:]:
-                for field in ("year", "cover", "rawCover", "series", "seriesNum", "author"):
+                for field in ("year", "cover", "rawCover", "series", "seriesNum", "author", "chapters", "duration"):
                     if not primary.get(field) and alt.get(field):
                         primary[field] = alt[field]
             primary["alternates"] = [
@@ -1538,6 +1669,7 @@ class AbookClient:
                     "format": e.get("format", ""),
                     "size": e.get("size", ""),
                     "duration": e.get("duration", ""),
+                    "chapters": e.get("chapters", ""),
                     "thanks": e.get("thanks", 0),
                     "cover": e.get("cover", ""),
                     "inPlex": e.get("inPlex", False),
@@ -1546,7 +1678,7 @@ class AbookClient:
             ]
             grouped.append(primary)
 
-        collections.sort(key=cls._edition_score, reverse=True)
+        collections.sort(key=cls._edition_rank_key, reverse=True)
         return grouped, collections
 
     def get_series_catalogue(
@@ -2365,7 +2497,83 @@ def infer_nzb_subject_password(nzb_bytes: bytes) -> str:
     return ""
 
 
-def _resolve_via_nzbindex(search_string: str) -> tuple[bytes | None, str]:
+def _remaining_timeout(default_timeout: float, deadline: float | None) -> float:
+    if deadline is None:
+        return max(1.0, float(default_timeout))
+    rem = deadline - time.monotonic()
+    if rem <= 0.05:
+        raise TimeoutError("NZB resolution timeout budget exhausted")
+    return max(0.5, min(float(default_timeout), rem))
+
+
+def _urlopen_with_retry(
+    req_or_url: Any,
+    *,
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+    retries: int = 2,
+    backoff: float = 0.4,
+    deadline: float | None = None,
+    sleep_fn: Any = time.sleep,
+) -> bytes:
+    last_exc: Exception | None = None
+    for attempt in range(max(0, int(retries)) + 1):
+        eff_timeout = _remaining_timeout(timeout, deadline)
+        try:
+            with urllib.request.urlopen(req_or_url, timeout=eff_timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < retries:
+                last_exc = exc
+                delay = min(10.0, max(0.0, backoff * (2 ** attempt)))
+                ra = getattr(exc, "headers", None).get("Retry-After") if getattr(exc, "headers", None) else None
+                if ra:
+                    try:
+                        delay = min(10.0, max(0.0, float(str(ra).strip())))
+                    except ValueError:
+                        pass
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= delay + 0.2:
+                        raise TimeoutError("NZB resolution timeout budget exhausted during retry backoff") from exc
+                if delay > 0:
+                    sleep_fn(delay)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            if attempt < retries:
+                last_exc = exc
+                delay = min(10.0, max(0.0, backoff * (2 ** attempt)))
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= delay + 0.2:
+                        raise TimeoutError("NZB resolution timeout budget exhausted during retry backoff") from exc
+                if delay > 0:
+                    sleep_fn(delay)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _rank_nzbindex_items(items: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    q_low = (query or "").strip().lower()
+    valid = [it for it in items if isinstance(it, dict) and it.get("id") and int(it.get("size") or 0) > 32768]
+
+    def _key(it: dict[str, Any]) -> tuple[int, int, int, str]:
+        name_low = str(it.get("name") or "").lower()
+        exact = 1 if (q_low and q_low in name_low) else 0
+        m4b = 1 if ("m4b" in name_low or "audiobook" in name_low) else 0
+        size = int(it.get("size") or 0)
+        return (exact, m4b, size, str(it.get("id") or ""))
+
+    return sorted(valid, key=_key, reverse=True)
+
+
+def _resolve_via_nzbindex(search_string: str, *, deadline: float | None = None) -> tuple[bytes | None, str]:
     for q in _candidate_queries(search_string):
         url = "https://nzbindex.com/api/search?" + urllib.parse.urlencode(
             {"q": q, "sort": "sizedesc", "max": "25"}
@@ -2374,19 +2582,18 @@ def _resolve_via_nzbindex(search_string: str) -> tuple[bytes | None, str]:
             url,
             headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        raw = _urlopen_with_retry(req, timeout=HTTP_TIMEOUT_SECONDS, retries=2, deadline=deadline)
+        payload = json.loads(raw.decode("utf-8", errors="ignore"))
         items = ((payload.get("data") or {}).get("content")) or []
-        valid = [it for it in items if it.get("id") and int(it.get("size") or 0) > 32768]
-        if not valid:
+        ranked = _rank_nzbindex_items(items, q)
+        if not ranked:
             continue
-        # If multiple collections share the exact search token, include up to 10 matching IDs
         q_low = q.lower()
         matching_ids = [
             str(it["id"])
-            for it in valid
+            for it in ranked
             if q_low in str(it.get("name") or "").lower()
-        ] or [str(valid[0]["id"])]
+        ] or [str(ranked[0]["id"])]
         matching_ids = matching_ids[:10]
 
         if len(matching_ids) == 1:
@@ -2395,27 +2602,24 @@ def _resolve_via_nzbindex(search_string: str) -> tuple[bytes | None, str]:
             dl_url = f"https://nzbindex.com/download?ids={urllib.parse.quote(','.join(matching_ids))}"
 
         dreq = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(dreq, timeout=20) as dresp:
-            nzb_bytes = dresp.read()
+        nzb_bytes = _urlopen_with_retry(dreq, timeout=max(HTTP_TIMEOUT_SECONDS, 18.0), retries=1, deadline=deadline)
         if _is_valid_nzb_bytes(nzb_bytes):
             return nzb_bytes, "NZBIndex"
     return None, ""
 
 
-def _resolve_via_binsearch(search_string: str) -> tuple[bytes | None, str]:
+def _resolve_via_binsearch(search_string: str, *, deadline: float | None = None) -> tuple[bytes | None, str]:
     for q in _candidate_queries(search_string):
         url = "https://binsearch.info/search?" + urllib.parse.urlencode({"q": q})
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+        html = _urlopen_with_retry(req, timeout=HTTP_TIMEOUT_SECONDS, retries=2, deadline=deadline).decode("utf-8", errors="ignore")
         ids = re.findall(r'<input[^>]*type="checkbox"[^>]*name="([^"]+)"', html)
         if not ids:
             continue
         params = [(cid, "on") for cid in ids[:10]]
         dl_url = "https://binsearch.info/nzb?" + urllib.parse.urlencode(params)
         dreq = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(dreq, timeout=20) as dresp:
-            nzb_bytes = dresp.read()
+        nzb_bytes = _urlopen_with_retry(dreq, timeout=max(HTTP_TIMEOUT_SECONDS, 18.0), retries=1, deadline=deadline)
         if _is_valid_nzb_bytes(nzb_bytes):
             return nzb_bytes, "Binsearch"
     return None, ""
@@ -2424,23 +2628,40 @@ def _resolve_via_binsearch(search_string: str) -> tuple[bytes | None, str]:
 class MiniNNTP:
     """Zero-dependency SSL NNTP client for high-speed date binary search & XOVER scanning."""
 
-    def __init__(self, host: str, port: int, user: str, password: str, use_ssl: bool = True) -> None:
-        raw = socket.create_connection((host, port), timeout=18)
-        if use_ssl:
-            ctx = ssl.create_default_context()
-            self.sock: socket.socket = ctx.wrap_socket(raw, server_hostname=host)
-        else:
-            self.sock = raw
-        self.f = self.sock.makefile("rb")
-        banner = self.readline()
-        if not banner.startswith(("200", "201")):
-            raise RuntimeError(f"NNTP banner error: {banner}")
-        if user:
-            r1 = self.cmd(f"AUTHINFO USER {user}")
-            if r1.startswith("381"):
-                r2 = self.cmd(f"AUTHINFO PASS {password}")
-                if not r2.startswith("281"):
-                    raise RuntimeError("NNTP authentication failed.")
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        use_ssl: bool = True,
+        timeout: float = 18.0,
+    ) -> None:
+        eff_timeout = max(0.5, float(timeout))
+        raw = socket.create_connection((host, port), timeout=eff_timeout)
+        try:
+            if use_ssl:
+                ctx = ssl.create_default_context()
+                self.sock: socket.socket = ctx.wrap_socket(raw, server_hostname=host)
+            else:
+                self.sock = raw
+            self.sock.settimeout(eff_timeout)
+            self.f = self.sock.makefile("rb")
+            banner = self.readline()
+            if not banner.startswith(("200", "201")):
+                raise RuntimeError(f"NNTP banner error: {banner}")
+            if user:
+                r1 = self.cmd(f"AUTHINFO USER {user}")
+                if r1.startswith("381"):
+                    r2 = self.cmd(f"AUTHINFO PASS {password}")
+                    if not r2.startswith("281"):
+                        raise RuntimeError("NNTP authentication failed.")
+        except Exception:
+            try:
+                raw.close()
+            except Exception:
+                pass
+            raise
 
     def readline_raw(self) -> bytes:
         return self.f.readline()
@@ -2599,6 +2820,8 @@ def _resolve_via_direct_nntp(
     search_string: str,
     created_at_iso: str,
     password: str = "",
+    *,
+    deadline: float | None = None,
 ) -> tuple[bytes | None, str]:
     cfg = get_sab_and_nntp_config()
     host = cfg["nntp_host"]
@@ -2624,9 +2847,11 @@ def _resolve_via_direct_nntp(
     token_sets = _nntp_token_sets(search_string)
 
     for grp in NNTP_GROUPS:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Direct NNTP timeout budget exhausted")
         ctrl: MiniNNTP | None = None
         try:
-            ctrl = MiniNNTP(host, port, user, pw, use_ssl=use_ssl)
+            ctrl = MiniNNTP(host, port, user, pw, use_ssl=use_ssl, timeout=_remaining_timeout(18.0, deadline))
             _, first, last = ctrl.group(grp)
             center = _bsearch_article_by_ts(ctrl, first, last, base_ts)
             ctrl.close()
@@ -2645,6 +2870,8 @@ def _resolve_via_direct_nntp(
                     windows.append(wings)
 
             for span_list in windows:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Direct NNTP timeout budget exhausted")
                 worker_slices: list[tuple[int, int]] = []
                 for s_lo, s_hi in span_list:
                     if s_hi < s_lo:
@@ -2659,11 +2886,15 @@ def _resolve_via_direct_nntp(
                     continue
 
                 def _scan_slice(rng: tuple[int, int]) -> list[list[str]]:
-                    w = MiniNNTP(host, port, user, pw, use_ssl=use_ssl)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return []
+                    w = MiniNNTP(host, port, user, pw, use_ssl=use_ssl, timeout=_remaining_timeout(18.0, deadline))
                     try:
                         w.group(grp)
                         out: list[list[str]] = []
                         for sub_lo in range(rng[0], rng[1] + 1, 10000):
+                            if deadline is not None and time.monotonic() >= deadline:
+                                break
                             sub_hi = min(rng[1], sub_lo + 9999)
                             for r in w.xover(sub_lo, sub_hi):
                                 if _nntp_subject_matches(r[1].lower(), needles, token_sets):
@@ -2681,6 +2912,8 @@ def _resolve_via_direct_nntp(
                     nzb_bytes = _synthesize_nzb_from_xover(grp, hits, password=password)
                     if _is_valid_nzb_bytes(nzb_bytes):
                         return nzb_bytes, f"Direct NNTP ({grp})"
+        except TimeoutError:
+            raise
         except Exception as exc:
             print(f"[NNTP WARN] {grp}: {exc}", file=sys.stderr)
         finally:
@@ -2690,10 +2923,74 @@ def _resolve_via_direct_nntp(
     return None, ""
 
 
+def _score_prowlarr_hit(hit: dict[str, Any], author: str, title: str) -> tuple[float, int, int, str]:
+    """Score Tier 4 Prowlarr audiobook hits with deterministic tie-breakers."""
+    raw_t = str(hit.get("title") or "")
+    low_t = raw_t.lower()
+    htitle_norm = normalize_author_key(raw_t)
+    htokens = set(htitle_norm.split())
+    surnames = _author_surname_tokens(author)
+    ctitle = clean_book_lookup_title(title)
+    t_words = [w for w in _norm_compare_title(ctitle).split() if len(w) >= 3]
+
+    score = 0.0
+    if re.search(r"\bm4b\b|\bchaptered\b", low_t):
+        score += 120.0
+    elif re.search(r"\b(?:mp3|m4a|flac|opus)\b", low_t):
+        score += 40.0
+    if "unabridged" in low_t:
+        score += 45.0
+    elif "abridged" in low_t:
+        score -= 80.0
+    if re.search(r"\bsample\b", low_t):
+        score -= 100.0
+    if surnames and any(sn in htokens for sn in surnames):
+        score += 60.0
+    if t_words:
+        matched_words = sum(1 for tw in t_words if tw in htokens)
+        score += (matched_words / len(t_words)) * 100.0
+    grabs = max(0, int(hit.get("grabs") or 0))
+    score += min(grabs, 500) * 1.5
+    size = max(0, int(hit.get("size") or 0))
+    if 50 * 1024 * 1024 <= size <= 4 * 1024 * 1024 * 1024:
+        score += 40.0
+    elif size > 4 * 1024 * 1024 * 1024:
+        score += 15.0
+    return (round(score, 4), grabs, size, raw_t.lower())
+
+
+def _rank_prowlarr_hits(hits: list[dict[str, Any]], author: str, title: str) -> list[dict[str, Any]]:
+    ebook_noise_re = re.compile(r"\b(?:epub|mobi|azw3?|pdf|ebook|cbr|cbz)\b", re.I)
+    ctitle = clean_book_lookup_title(title)
+    surnames = _author_surname_tokens(author)
+    t_words = [w for w in _norm_compare_title(ctitle).split() if len(w) >= 3]
+    eligible: list[dict[str, Any]] = []
+    for h in hits:
+        if not isinstance(h, dict):
+            continue
+        if str(h.get("protocol") or "").lower() != "usenet":
+            continue
+        if int(h.get("size") or 0) < 12 * 1024 * 1024:
+            continue
+        raw_t = str(h.get("title") or "")
+        if ebook_noise_re.search(raw_t):
+            continue
+        htitle_norm = normalize_author_key(raw_t)
+        htokens = htitle_norm.split()
+        if surnames and not any(sn in htokens for sn in surnames):
+            continue
+        if t_words and not all(tw in htokens for tw in t_words):
+            continue
+        eligible.append(h)
+    return sorted(eligible, key=lambda h: _score_prowlarr_hit(h, author, title), reverse=True)
+
+
 def _resolve_via_prowlarr(
     search_string: str,
     author: str = "",
     title: str = "",
+    *,
+    deadline: float | None = None,
 ) -> tuple[bytes | None, str]:
     """Tier 4: Search local Prowlarr Newznab indexers by Usenet token, then by Audiobook metadata (cat 3030)."""
     pcfg = get_prowlarr_config()
@@ -2710,8 +3007,8 @@ def _resolve_via_prowlarr(
             f"{purl}/api/v1/search?" + urllib.parse.urlencode(params),
             headers={"X-Api-Key": pkey, "Accept": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=18) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        raw = _urlopen_with_retry(req, timeout=max(HTTP_TIMEOUT_SECONDS, 18.0), retries=1, deadline=deadline)
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
         return data if isinstance(data, list) else []
 
     def _download_prowlarr_hit(hit: dict[str, Any], label_suffix: str = "") -> tuple[bytes | None, str]:
@@ -2719,8 +3016,7 @@ def _resolve_via_prowlarr(
         if not dl:
             return None, ""
         req = urllib.request.Request(dl, headers={"X-Api-Key": pkey, "User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            nzb_bytes = resp.read()
+        nzb_bytes = _urlopen_with_retry(req, timeout=max(HTTP_TIMEOUT_SECONDS, 20.0), retries=1, deadline=deadline)
         if _is_valid_nzb_bytes(nzb_bytes):
             idx_name = str(hit.get("indexer") or "Newznab")
             return nzb_bytes, f"Prowlarr/{idx_name}{label_suffix}"
@@ -2729,11 +3025,23 @@ def _resolve_via_prowlarr(
     for q in _candidate_queries(search_string)[:3]:
         if len(q) < 7:
             continue
-        for hit in _query_prowlarr(q):
-            if str(hit.get("protocol") or "").lower() != "usenet":
-                continue
-            if int(hit.get("size") or 0) < 5 * 1024 * 1024:
-                continue
+        token_hits = [
+            h
+            for h in _query_prowlarr(q)
+            if isinstance(h, dict)
+            and str(h.get("protocol") or "").lower() == "usenet"
+            and int(h.get("size") or 0) >= 5 * 1024 * 1024
+        ]
+        token_hits.sort(
+            key=lambda h: (
+                1 if "m4b" in str(h.get("title") or "").lower() else 0,
+                int(h.get("grabs") or 0),
+                int(h.get("size") or 0),
+                str(h.get("title") or "").lower(),
+            ),
+            reverse=True,
+        )
+        for hit in token_hits:
             nzb, src = _download_prowlarr_hit(hit)
             if nzb:
                 return nzb, src
@@ -2741,23 +3049,8 @@ def _resolve_via_prowlarr(
     ctitle = clean_book_lookup_title(title)
     surnames = _author_surname_tokens(author)
     if ctitle and len(ctitle) >= 3 and surnames:
-        ebook_noise_re = re.compile(r"\b(?:epub|mobi|azw3?|pdf|ebook|cbr|cbz)\b", re.I)
-        t_words = [w for w in _norm_compare_title(ctitle).split() if len(w) >= 3]
         hits = _query_prowlarr(f"{author} {ctitle}".strip(), cats=[3030])
-        usenet_hits = [
-            h
-            for h in hits
-            if str(h.get("protocol") or "").lower() == "usenet"
-            and int(h.get("size") or 0) >= 12 * 1024 * 1024
-            and not ebook_noise_re.search(str(h.get("title") or ""))
-        ]
-        usenet_hits.sort(key=lambda h: int(h.get("grabs") or 0), reverse=True)
-        for hit in usenet_hits:
-            htitle_norm = normalize_author_key(str(hit.get("title") or ""))
-            if not any(sn in htitle_norm.split() for sn in surnames):
-                continue
-            if t_words and not all(tw in htitle_norm.split() for tw in t_words):
-                continue
+        for hit in _rank_prowlarr_hits(hits, author, title):
             nzb, src = _download_prowlarr_hit(hit, " [Audiobook Match]")
             if nzb:
                 return nzb, src
@@ -2771,17 +3064,31 @@ def resolve_search_string_to_nzb(
     password: str = "",
     author: str = "",
     title: str = "",
+    *,
+    total_timeout: float | None = None,
+    tier_timeout: float | None = None,
 ) -> tuple[bytes, str, str]:
+    overall_budget = max(1.0, float(NZB_TOTAL_TIMEOUT_SECONDS if total_timeout is None else total_timeout))
+    per_tier_budget = max(1.0, float(NZB_TIER_TIMEOUT_SECONDS if tier_timeout is None else tier_timeout))
+    overall_deadline = time.monotonic() + overall_budget
     errors: list[str] = []
+
+    def _tier_deadline() -> float:
+        return min(overall_deadline, time.monotonic() + per_tier_budget)
+
     tiers = [
-        ("NZBIndex", lambda: _resolve_via_nzbindex(search_string)),
-        ("Binsearch", lambda: _resolve_via_binsearch(search_string)),
-        ("Direct NNTP", lambda: _resolve_via_direct_nntp(search_string, created_at_iso, password)),
-        ("Prowlarr", lambda: _resolve_via_prowlarr(search_string, author=author, title=title)),
+        ("NZBIndex", lambda dl: _resolve_via_nzbindex(search_string, deadline=dl)),
+        ("Binsearch", lambda dl: _resolve_via_binsearch(search_string, deadline=dl)),
+        ("Direct NNTP", lambda dl: _resolve_via_direct_nntp(search_string, created_at_iso, password, deadline=dl)),
+        ("Prowlarr", lambda dl: _resolve_via_prowlarr(search_string, author=author, title=title, deadline=dl)),
     ]
     for name, fn in tiers:
+        if time.monotonic() >= overall_deadline:
+            errors.append(f"{name}: skipped (overall timeout budget exhausted)")
+            continue
+        tdl = _tier_deadline()
         try:
-            nzb_bytes, source = fn()
+            nzb_bytes, source = fn(tdl)
             if nzb_bytes and _is_valid_nzb_bytes(nzb_bytes):
                 eff_pw = password or infer_nzb_subject_password(nzb_bytes)
                 return inject_nzb_password(nzb_bytes, eff_pw), source, eff_pw
@@ -2874,30 +3181,321 @@ def format_series_collection_title(series_name: str) -> str:
     return f"{base} Series" if base else ""
 
 
-def inspect_embedded_audio_tags(audio_path: Path) -> dict[str, str]:
-    if not audio_path or not audio_path.exists() or not shutil.which("ffprobe"):
-        return {}
+def format_duration_seconds(seconds: float | None) -> str:
+    if seconds is None or seconds <= 0:
+        return ""
+    total = int(round(float(seconds)))
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins:02d}m"
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _iter_mp4_boxes(fh: Any, start: int, end: int, max_boxes: int = 256):
+    pos = start
+    seen = 0
+    while pos + 8 <= end and seen < max_boxes:
+        seen += 1
+        fh.seek(pos)
+        hdr = fh.read(8)
+        if len(hdr) < 8:
+            break
+        size, btype = struct.unpack(">I4s", hdr)
+        hdr_len = 8
+        if size == 1:
+            ext = fh.read(8)
+            if len(ext) < 8:
+                break
+            size = struct.unpack(">Q", ext)[0]
+            hdr_len = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr_len or pos + size > end:
+            break
+        yield btype, pos + hdr_len, pos + size
+        pos += size
+
+
+def _parse_m4b_atoms(audio_path: Path) -> dict[str, Any]:
+    """Pure-Python ISO BMFF/M4B parser extracting mvhd duration and Nero chpl chapter markers."""
+    out: dict[str, Any] = {"durationSeconds": 0.0, "chapters": [], "chapterCount": 0}
+    if not audio_path or not audio_path.is_file():
+        return out
     try:
-        proc = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(audio_path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        raw_tags = (json.loads(proc.stdout or "{}").get("format") or {}).get("tags") or {}
-        low_map = {str(k).lower(): str(v).strip() for k, v in raw_tags.items() if v is not None}
-        return {
-            "series": low_map.get("series") or "",
-            "part": low_map.get("part") or low_map.get("series-part") or "",
-            "album_artist": low_map.get("album_artist") or low_map.get("albumartist") or "",
-            "artist": low_map.get("artist") or "",
-            "album": low_map.get("album") or "",
-            "sort_album": low_map.get("sort_album") or "",
-            "asin": low_map.get("audible_asin") or "",
-        }
+        file_size = audio_path.stat().st_size
+        if file_size < 16:
+            return out
+        duration_sec = 0.0
+        raw_chapters: list[tuple[float, str]] = []
+        with audio_path.open("rb") as fh:
+            for btype, dstart, dend in _iter_mp4_boxes(fh, 0, file_size):
+                if btype != b"moov":
+                    continue
+                for ctype, cstart, cend in _iter_mp4_boxes(fh, dstart, dend):
+                    if ctype == b"mvhd" and cend - cstart >= 20:
+                        fh.seek(cstart)
+                        ver = fh.read(1)[0]
+                        fh.read(3)  # flags
+                        if ver == 0 and cend - cstart >= 20:
+                            _, _, timescale, dur = struct.unpack(">IIII", fh.read(16))
+                            if timescale > 0 and dur > 0:
+                                duration_sec = round(dur / float(timescale), 3)
+                        elif ver == 1 and cend - cstart >= 32:
+                            _, _, timescale, dur = struct.unpack(">QQIQ", fh.read(28))
+                            if timescale > 0 and dur > 0:
+                                duration_sec = round(dur / float(timescale), 3)
+                    elif ctype == b"udta":
+                        for utype, ustart, uend in _iter_mp4_boxes(fh, cstart, cend):
+                            if utype == b"chpl" and uend - ustart >= 9:
+                                fh.seek(ustart)
+                                payload = fh.read(min(256 * 1024, uend - ustart))
+                                ver = payload[0]
+                                if ver == 1 and len(payload) >= 9:
+                                    count = struct.unpack(">I", payload[5:9])[0]
+                                    off = 9
+                                elif len(payload) >= 5:
+                                    count = payload[4]
+                                    off = 5
+                                else:
+                                    count = 0
+                                    off = len(payload)
+                                for _ in range(min(count, 500)):
+                                    if off + 9 > len(payload):
+                                        break
+                                    start_100ns = struct.unpack(">Q", payload[off : off + 8])[0]
+                                    tlen = payload[off + 8]
+                                    off += 9
+                                    if off + tlen > len(payload):
+                                        break
+                                    ctitle = payload[off : off + tlen].decode("utf-8", errors="replace").strip()
+                                    off += tlen
+                                    raw_chapters.append((round(start_100ns / 10_000_000.0, 3), ctitle))
+        raw_chapters.sort(key=lambda item: item[0])
+        chapters: list[dict[str, Any]] = []
+        for idx, (start_s, ctitle) in enumerate(raw_chapters):
+            if idx + 1 < len(raw_chapters):
+                end_s = max(start_s, raw_chapters[idx + 1][0])
+            elif duration_sec > start_s:
+                end_s = duration_sec
+            else:
+                end_s = start_s
+            chapters.append(
+                {
+                    "index": idx + 1,
+                    "title": ctitle or f"Chapter {idx + 1}",
+                    "startSeconds": round(start_s, 3),
+                    "endSeconds": round(end_s, 3),
+                    "durationSeconds": round(max(0.0, end_s - start_s), 3),
+                }
+            )
+        out["durationSeconds"] = duration_sec
+        out["chapters"] = chapters
+        out["chapterCount"] = len(chapters)
     except Exception:
+        return out
+    return out
+
+
+def inspect_audio_metadata(audio_path: Path, timeout: float = 15.0) -> dict[str, Any]:
+    """Extract embedded tags, duration, codec/bitrate, and M4B chapters via ffprobe with pure-Python M4B atom fallback."""
+    empty: dict[str, Any] = {
+        "tags": {},
+        "durationSeconds": 0.0,
+        "durationFormatted": "",
+        "bitrateKbps": 0,
+        "codec": "",
+        "formatName": audio_path.suffix.lstrip(".").lower() if audio_path else "",
+        "sizeBytes": 0,
+        "chapterCount": 0,
+        "chapters": [],
+        "hasChapters": False,
+        "source": "",
+    }
+    if not audio_path or not audio_path.is_file():
+        return empty
+    try:
+        empty["sizeBytes"] = int(audio_path.stat().st_size)
+    except OSError:
+        pass
+
+    ffprobe_bin = shutil.which("ffprobe")
+    sources: list[str] = []
+    if ffprobe_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "quiet",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_chapters",
+                    "-show_streams",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=max(2.0, float(timeout)),
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                probe = json.loads(proc.stdout)
+                fmt = probe.get("format") or {}
+                raw_tags = fmt.get("tags") or {}
+                low_map = {str(k).lower(): str(v).strip() for k, v in raw_tags.items() if v is not None}
+                empty["tags"] = {
+                    "series": low_map.get("series") or "",
+                    "part": low_map.get("part") or low_map.get("series-part") or "",
+                    "album_artist": low_map.get("album_artist") or low_map.get("albumartist") or "",
+                    "artist": low_map.get("artist") or "",
+                    "album": low_map.get("album") or "",
+                    "sort_album": low_map.get("sort_album") or "",
+                    "asin": low_map.get("audible_asin") or "",
+                }
+                if fmt.get("duration"):
+                    try:
+                        empty["durationSeconds"] = round(max(0.0, float(fmt["duration"])), 3)
+                    except (TypeError, ValueError):
+                        pass
+                if fmt.get("bit_rate"):
+                    try:
+                        empty["bitrateKbps"] = int(round(float(fmt["bit_rate"]) / 1000.0))
+                    except (TypeError, ValueError):
+                        pass
+                for stream in probe.get("streams") or []:
+                    if isinstance(stream, dict) and stream.get("codec_type") == "audio":
+                        empty["codec"] = str(stream.get("codec_name") or "")
+                        break
+                parsed_chapters: list[dict[str, Any]] = []
+                for idx, ch in enumerate(probe.get("chapters") or [], start=1):
+                    if not isinstance(ch, dict):
+                        continue
+                    try:
+                        st = round(max(0.0, float(ch.get("start_time") or 0.0)), 3)
+                        en = round(max(st, float(ch.get("end_time") or st)), 3)
+                    except (TypeError, ValueError):
+                        st, en = 0.0, 0.0
+                    ctags = ch.get("tags") if isinstance(ch.get("tags"), dict) else {}
+                    ctitle = str(ctags.get("title") or ctags.get("TITLE") or f"Chapter {idx}").strip()
+                    parsed_chapters.append(
+                        {
+                            "index": idx,
+                            "title": ctitle or f"Chapter {idx}",
+                            "startSeconds": st,
+                            "endSeconds": en,
+                            "durationSeconds": round(max(0.0, en - st), 3),
+                        }
+                    )
+                if parsed_chapters:
+                    empty["chapters"] = parsed_chapters
+                    empty["chapterCount"] = len(parsed_chapters)
+                sources.append("ffprobe")
+        except Exception:
+            pass
+
+    ext = audio_path.suffix.lower()
+    if ext in (".m4b", ".m4a", ".mp4") and (empty["durationSeconds"] <= 0 or empty["chapterCount"] == 0):
+        atom_meta = _parse_m4b_atoms(audio_path)
+        used_atoms = False
+        if empty["durationSeconds"] <= 0 and atom_meta["durationSeconds"] > 0:
+            empty["durationSeconds"] = atom_meta["durationSeconds"]
+            used_atoms = True
+        if empty["chapterCount"] == 0 and atom_meta["chapterCount"] > 0:
+            empty["chapters"] = atom_meta["chapters"]
+            empty["chapterCount"] = atom_meta["chapterCount"]
+            used_atoms = True
+        if used_atoms:
+            sources.append("m4b_atoms")
+
+    empty["durationFormatted"] = format_duration_seconds(empty["durationSeconds"])
+    empty["hasChapters"] = empty["chapterCount"] > 0
+    empty["source"] = "+".join(sources)
+    return empty
+
+
+def _natural_sort_key(path: Path) -> tuple[Any, ...]:
+    parts = re.split(r"(\d+)", path.as_posix().lower())
+    return tuple(int(p) if p.isdigit() else p for p in parts)
+
+
+def inspect_book_dir_metadata(book_dir: Path, timeout: float = 15.0) -> dict[str, Any]:
+    """Aggregate duration, format, bitrate, and M4B chapters across all audio files in a book directory."""
+    audio_files = sorted(_find_files_by_ext(book_dir, AUDIO_EXTS), key=_natural_sort_key)
+    if not audio_files:
+        return {
+            "trackCount": 0,
+            "durationSeconds": 0.0,
+            "durationFormatted": "",
+            "chapterCount": 0,
+            "chapters": [],
+            "hasChapters": False,
+            "audioFormat": "",
+            "bitrateKbps": 0,
+            "totalSizeBytes": 0,
+        }
+    total_dur = 0.0
+    total_bytes = 0
+    chapters: list[dict[str, Any]] = []
+    formats: list[str] = []
+    bitrates: list[int] = []
+    for af in audio_files:
+        meta = inspect_audio_metadata(af, timeout=timeout)
+        dur = float(meta["durationSeconds"] or 0.0)
+        total_bytes += int(meta["sizeBytes"] or 0)
+        if meta["formatName"]:
+            formats.append(meta["formatName"].upper())
+        if meta["bitrateKbps"]:
+            bitrates.append(int(meta["bitrateKbps"]))
+        for ch in meta["chapters"]:
+            chapters.append(
+                {
+                    "index": len(chapters) + 1,
+                    "title": ch["title"],
+                    "startSeconds": round(total_dur + float(ch["startSeconds"]), 3),
+                    "endSeconds": round(total_dur + float(ch["endSeconds"]), 3),
+                    "durationSeconds": ch["durationSeconds"],
+                }
+            )
+        total_dur += dur
+
+    primary_fmt = "M4B" if "M4B" in formats else (formats[0] if formats else "")
+    avg_kbps = int(round(sum(bitrates) / len(bitrates))) if bitrates else 0
+    return {
+        "trackCount": len(audio_files),
+        "durationSeconds": round(total_dur, 3),
+        "durationFormatted": format_duration_seconds(total_dur),
+        "chapterCount": len(chapters),
+        "chapters": chapters[:250],
+        "hasChapters": len(chapters) > 0,
+        "audioFormat": primary_fmt,
+        "bitrateKbps": avg_kbps,
+        "totalSizeBytes": total_bytes,
+    }
+
+
+def inspect_embedded_audio_tags(audio_path: Path) -> dict[str, str]:
+    meta = inspect_audio_metadata(audio_path)
+    tags = dict(meta.get("tags") or {})
+    if not tags and meta.get("durationSeconds", 0) <= 0 and meta.get("chapterCount", 0) == 0:
         return {}
+    out: dict[str, str] = {
+        "series": str(tags.get("series") or ""),
+        "part": str(tags.get("part") or ""),
+        "album_artist": str(tags.get("album_artist") or ""),
+        "artist": str(tags.get("artist") or ""),
+        "album": str(tags.get("album") or ""),
+        "sort_album": str(tags.get("sort_album") or ""),
+        "asin": str(tags.get("asin") or ""),
+    }
+    if meta.get("durationFormatted"):
+        out["duration"] = str(meta["durationFormatted"])
+    if meta.get("chapterCount"):
+        out["chapters"] = str(meta["chapterCount"])
+    return out
 
 
 def resolve_canonical_import_metadata(
@@ -3437,6 +4035,16 @@ def import_completed_download_to_plex(job: dict[str, Any], host_storage: Path) -
         title=canon["title"],
     )
 
+    book_meta = inspect_book_dir_metadata(dest_dir)
+    if book_meta.get("durationSeconds"):
+        job["durationSeconds"] = book_meta["durationSeconds"]
+        job["durationFormatted"] = book_meta["durationFormatted"]
+    if book_meta.get("chapterCount"):
+        job["chapterCount"] = book_meta["chapterCount"]
+    if book_meta.get("audioFormat"):
+        job["audioFormat"] = book_meta["audioFormat"]
+    job["trackCount"] = book_meta.get("trackCount", moved_count)
+
     for extra in _find_files_by_ext(host_storage, IMAGE_EXTS | META_EXTS):
         target = dest_dir / extra.name
         if not target.exists():
@@ -3669,7 +4277,13 @@ class JobManager:
         self._work_queue.put(job_id)
         return self.public_view(existing)
 
-    def _try_alternate_editions(self, orig_did: str, unlocked: dict[str, Any]) -> tuple[dict[str, Any], bytes, str, str] | None:
+    def _try_alternate_editions(
+        self,
+        orig_did: str,
+        unlocked: dict[str, Any],
+        *,
+        total_timeout: float | None = None,
+    ) -> tuple[dict[str, Any], bytes, str, str] | None:
         btitle = clean_book_lookup_title(str(unlocked.get("title") or ""))
         author = str(unlocked.get("author") or "").strip()
         if not btitle or len(btitle) < 3:
@@ -3678,7 +4292,7 @@ class JobManager:
             candidates = ABOOK.search(f"{author} {btitle}".strip())
         except Exception:
             return None
-        tried = 0
+        eligible: list[dict[str, Any]] = []
         for cand in candidates:
             cid = str(cand.get("id") or "").strip()
             if not cid or cid == str(orig_did) or cand.get("isCollection"):
@@ -3688,6 +4302,17 @@ class JobManager:
             ct = clean_book_lookup_title(str(cand.get("title") or ""))
             if not _titles_equivalent(ct, btitle):
                 continue
+            eligible.append(cand)
+        eligible.sort(key=AbookClient._edition_rank_key, reverse=True)
+
+        budget = max(5.0, float(NZB_TOTAL_TIMEOUT_SECONDS if total_timeout is None else total_timeout))
+        deadline = time.monotonic() + budget
+        tried = 0
+        for cand in eligible:
+            rem = deadline - time.monotonic()
+            if rem <= 1.0:
+                break
+            cid = str(cand.get("id") or "").strip()
             tried += 1
             try:
                 alt_unlocked = ABOOK.unlock_discussion(cid)
@@ -3697,10 +4322,11 @@ class JobManager:
                     password=alt_unlocked["archive_password"],
                     author=alt_unlocked.get("author") or author,
                     title=alt_unlocked.get("title") or btitle,
+                    total_timeout=rem,
                 )
                 return alt_unlocked, nzb_bytes, f"{src} [Alt #{cid}]", eff_pw
             except Exception:
-                if tried >= 2:
+                if tried >= 3:
                     break
         return None
 
@@ -3854,6 +4480,11 @@ class JobManager:
                                     state="completed",
                                     progress=100,
                                     plexPath=plex_rel,
+                                    durationSeconds=j.get("durationSeconds", 0.0),
+                                    durationFormatted=j.get("durationFormatted", ""),
+                                    chapterCount=j.get("chapterCount", 0),
+                                    audioFormat=j.get("audioFormat", ""),
+                                    trackCount=j.get("trackCount", 0),
                                     stageLabel=f"Added to Plex Audiobooks: {plex_rel}",
                                 )
                             except Exception as imp_exc:
@@ -3909,7 +4540,7 @@ def _is_public_hostname(hostname: str) -> bool:
 # ---------------------------------------------------------------------------
 
 class BooksAPIHandler(BaseHTTPRequestHandler):
-    server_version = "PlexAudiobookBridge/1.2"
+    server_version = f"PlexAudiobookBridge/{VERSION}"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write(f"[{self.log_date_time_string()}] {fmt % args}\n")
@@ -3976,7 +4607,7 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
                 return
 
         if path == "/api/health":
-            self._send_json(200, {"ok": True, "service": "plex-audiobook-bridge"})
+            self._send_json(200, {"ok": True, "service": "plex-audiobook-bridge", "version": VERSION})
             return
 
         if path == "/api/auth/status":
@@ -4066,6 +4697,17 @@ class BooksAPIHandler(BaseHTTPRequestHandler):
                         "books": enrich_books_with_first_edition(LIBRARY_INDEX.list_books()),
                     },
                 )
+            elif path == "/api/library/metadata":
+                author_q = (qs.get("author") or [""])[0].strip()
+                folder_q = (qs.get("folder") or [""])[0].strip()
+                if not author_q or not folder_q:
+                    self._send_json(400, {"error": "Provide author and folder query parameters."})
+                    return
+                meta = LIBRARY_INDEX.get_book_metadata(author_q, folder_q)
+                if not meta:
+                    self._send_json(404, {"error": "Audiobook folder not found."})
+                    return
+                self._send_json(200, {"author": author_q, "folder": folder_q, "metadata": meta})
             else:
                 self._send_json(404, {"error": "Endpoint not found."})
         except Exception as exc:
@@ -4198,6 +4840,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Plex Audiobook Bridge — Invite-only Plex OAuth + Flarum Usenet unlock -> SABnzbd -> Plex Audiobooks daemon."
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("--host", default=BIND_HOST, help="Bind address (default: %(default)s)")
     parser.add_argument("--port", type=int, default=PORT, help="HTTP port (default: %(default)s)")
     args = parser.parse_args()
